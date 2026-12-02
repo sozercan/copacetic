@@ -80,6 +80,13 @@ var knownIntroducedCVEs = map[string]string{
 	// TODO: file tracking issue and reference it here; remove this entry
 	// once copa avoids installing fixed versions with known advisories.
 	"CVE-2026-17495": "moment 2.29.4 (report's fixed version) is affected; fix exists in 2.31.0",
+	// glob 13.0.7 and 14.0.2 are the fixed versions Trivy reports for
+	// CVE-2026-118773, but both are affected by CVE-2026-137196
+	// (glob >= 13.0.5, <= 14.0.5), fixed upstream in 14.0.6. Trivy does not
+	// report CVE-2026-137196 against the unpatched glob versions.
+	// TODO: file tracking issue and reference it here; remove this entry
+	// once copa avoids installing fixed versions with known advisories.
+	"CVE-2026-137196": "glob 13.0.7/14.0.2 (report's fixed versions) are affected; fix exists in 14.0.6",
 }
 
 // assertNoNewVulnerabilities verifies that every CVE present after
