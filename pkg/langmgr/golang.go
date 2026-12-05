@@ -52,6 +52,7 @@ type golangManager struct {
 	goVCSURL            string
 	imageRef            string
 	gitAuth             *gitauth.Store
+	goModConfig         *gitauth.GoModConfig
 	goBinaryPaths       []string // binary paths from all gobinary updates (including stdlib)
 	goStdlibBinaryPaths []string // binary paths specifically from stdlib gobinary updates
 	goBinaryGoVersion   string   // Go version from stdlib entries (e.g., "1.26.0")
@@ -882,11 +883,10 @@ func (gm *golangManager) upgradePackages(
 		return rebuiltState, rebuildFailedPkgs, nil
 	}
 
-	// If the user explicitly configured --go-vcs-url or --git-auth, fail fast
-	// rather than silently falling back to go.mod-only updates. Ensure all
-	// affected packages are reported as failed so --ignore-errors never emits
-	// false VEX "fixed" entries for an unchanged image.
-	if gm.goVCSURL != "" || (gm.gitAuth != nil && !gm.gitAuth.Empty()) {
+	// If the user explicitly configured --go-vcs-url, --git-auth, or private Go
+	// module settings, fail fast rather than silently falling back to go.mod-only
+	// updates (which execute target-image sh/go and must never receive secrets).
+	if gm.goVCSURL != "" || (gm.gitAuth != nil && !gm.gitAuth.Empty()) || (gm.goModConfig != nil && !gm.goModConfig.Empty()) {
 		if len(rebuildFailedPkgs) == 0 {
 			rebuildFailedPkgs = collectAffectedPackages(updates, stdlibFixedVersion != "")
 		}
@@ -1455,6 +1455,7 @@ func (gm *golangManager) attemptBinaryRebuild(
 			GoVCSURL:         gm.goVCSURL,
 			ImageSourceLabel: imageSourceLabel,
 			GitAuth:          gm.gitAuth,
+			GoModConfig:      gm.goModConfig,
 		}
 
 		// Attempt to rebuild this binary and merge into current state
