@@ -517,3 +517,12 @@ func TestBinaryReplacementEvidence(t *testing.T) {
 	require.Len(t, bins, 1)
 	assert.Equal(t, map[string]string{"example.org/a": "v1.2.0"}, bins[0].Dependencies)
 }
+
+func TestCompilerExperimentVersion(t *testing.T) {
+	for _, version := range []string{"go1.26.11-X:boringcrypto", "go1.26.11 X:boringcrypto"} {
+		bins := NewDetector().parseGoVersionOutput("=== BINARY: /app ===\n/target/app: " + version + "\n build GOOS=linux\n")
+		require.Len(t, bins, 1)
+		require.Equal(t, "go1.26.11", bins[0].GoVersion)
+		require.Equal(t, "boringcrypto", bins[0].BuildSettings["GOEXPERIMENT"])
+	}
+}
