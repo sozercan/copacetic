@@ -8,11 +8,12 @@ type PatchSummary struct {
 }
 
 type UpdateManifest struct {
-	Metadata       Metadata           `json:"metadata"`
-	OSUpdates      UpdatePackages     `json:"osupdates"`
-	LangUpdates    LangUpdatePackages `json:"langupdates"`
-	OSSummary      *PatchSummary      `json:"-"` // internal, not serialized
-	LibrarySummary *PatchSummary      `json:"-"` // internal, not serialized
+	LibraryPatchLevel string             `json:"-"` // Effective local policy for library selection and readback.
+	Metadata          Metadata           `json:"metadata"`
+	OSUpdates         UpdatePackages     `json:"osupdates"`
+	LangUpdates       LangUpdatePackages `json:"langupdates"`
+	OSSummary         *PatchSummary      `json:"-"` // internal, not serialized
+	LibrarySummary    *PatchSummary      `json:"-"` // internal, not serialized
 }
 
 // CombinedSummary merges OS and library summaries into a single PatchSummary.
