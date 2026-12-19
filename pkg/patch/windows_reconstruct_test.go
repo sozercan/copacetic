@@ -11,9 +11,11 @@ import (
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	v1types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/solver/pb"
@@ -22,6 +24,34 @@ import (
 
 	"github.com/project-copacetic/copacetic/pkg/types"
 )
+
+func TestWindowsRegistryDispatch(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///nonexistent/docker.sock")
+	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", "")
+	srv := httptest.NewServer(registry.New())
+	defer srv.Close()
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/example/app")
+	require.NoError(t, err)
+	src := windowsTestImage(t, 999, static.NewLayer([]byte("base"), v1types.OCIUncompressedLayer))
+	tag := repo.Tag("windows")
+	require.NoError(t, remote.Write(tag, src.image))
+	opts := &types.Options{Image: tag.Name(), PkgTypes: "os"}
+	t.Setenv("COPA_EXPERIMENTAL", "")
+	require.ErrorContains(t, patchWithContext(t.Context(), opts), "COPA_EXPERIMENTAL=1")
+	t.Setenv("COPA_EXPERIMENTAL", "1")
+	require.ErrorContains(t, patchWithContext(t.Context(), opts), "requires --push")
+	opts.Push = true
+	opts.Platforms = []string{"linux/amd64"}
+	require.ErrorContains(t, patchWithContext(t.Context(), opts), "only --platform windows/amd64")
+
+	// A one-child index looks like a single platform but is not a standalone
+	// manifest. It must never be replaced by its child.
+	index := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{Add: src.image, Descriptor: v1.Descriptor{Platform: src.config.Platform()}})
+	require.NoError(t, remote.WriteIndex(repo.Tag("index"), index))
+	opts.Image = repo.Tag("index").Name()
+	opts.Platforms = nil
+	require.ErrorContains(t, patchWithContext(t.Context(), opts), "child digest")
+}
 
 func TestWindowsDestination(t *testing.T) {
 	for _, tc := range []struct {
@@ -37,16 +67,19 @@ func TestWindowsDestination(t *testing.T) {
 		{"no ignored errors", func(o *types.Options) { o.IgnoreError = true }, "ignore-errors"},
 		{"no OCI", func(o *types.Options) { o.InputOCILayout = "input" }, "registry"},
 		{"no libraries", func(o *types.Options) { o.PkgTypes = "os,library" }, "only OS"},
+		{"scanner override", func(o *types.Options) { o.Scanner = "custom" }, "scanner"},
+		{"compression", func(o *types.Options) { o.Compression = "gzip" }, "compression"},
 		{"same tag", func(o *types.Options) { o.PatchedTag = "v1" }, "different output"},
 		{"digest destination", func(o *types.Options) { o.PatchedTag = "registry.example/app@sha256:123" }, "tagged destination"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := &types.Options{Image: "registry.example/app:v1", Push: true, WindowsReconstruct: true}
+			opts := &types.Options{Image: "registry.example/app:v1", Push: true}
 			tc.set(opts)
-			require.ErrorContains(t, patchWithContext(t.Context(), opts), tc.want)
+			_, err := windowsDestination(opts)
+			require.ErrorContains(t, err, tc.want)
 		})
 	}
-	opts := &types.Options{Image: "registry.example/app:v1", WindowsReconstruct: true, Push: true, Suffix: "serviced"}
+	opts := &types.Options{Image: "registry.example/app:v1", Push: true, Suffix: "serviced"}
 	tag, err := windowsDestination(opts)
 	require.NoError(t, err)
 	require.Equal(t, "registry.example/app:v1-serviced", tag.Name())

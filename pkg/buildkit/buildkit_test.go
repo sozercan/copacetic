@@ -826,8 +826,9 @@ func TestDiscoverPlatformsMutableTagKeepsLocalPlatform(t *testing.T) {
 		return nil, nil
 	}
 
-	platforms, err := DiscoverPlatformsFromReference("example.com/test/image:latest")
+	platforms, image, err := DiscoverPlatformsAndRegistryImage(t.Context(), "example.com/test/image:latest")
 	require.NoError(t, err)
+	require.Nil(t, image, "a local tag must not supply a registry image")
 	require.Len(t, platforms, 1)
 	assert.Equal(t, "arm64", platforms[0].Architecture)
 }

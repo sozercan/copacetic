@@ -201,24 +201,9 @@ func TestNewPatchCmdLibraryPatchLevel(t *testing.T) {
 	}
 }
 
-func TestWindowsReconstructFlag(t *testing.T) {
-	t.Setenv("COPA_EXPERIMENTAL", "")
-	require.Nil(t, NewPatchCmd().Flags().Lookup("windows-reconstruct"))
-	t.Setenv("COPA_EXPERIMENTAL", "1")
-	original := patchImage
-	t.Cleanup(func() { patchImage = original })
-	var got *types.Options
-	patchImage = func(_ context.Context, opts *types.Options) error { got = opts; return nil }
-	for _, args := range [][]string{{"--config", "bulk.yml"}, {"--image", "test/app", "--format", "openvex"}, {"--image", "test/app", "--compression", "gzip"}} {
-		cmd := NewPatchCmd()
-		cmd.SetArgs(append([]string{"--windows-reconstruct"}, args...))
-		require.ErrorContains(t, cmd.Execute(), "--windows-reconstruct")
-		require.Nil(t, got)
+func TestWindowsReconstructionNeedsNoDedicatedFlag(t *testing.T) {
+	for _, experimental := range []string{"", "1"} {
+		t.Setenv("COPA_EXPERIMENTAL", experimental)
+		require.Nil(t, NewPatchCmd().Flags().Lookup("windows-reconstruct"))
 	}
-	cmd := NewPatchCmd()
-	cmd.SetArgs([]string{"-i", "example.org/my/app:v1", "--windows-reconstruct", "--push", "--platform", "windows/amd64"})
-	require.NoError(t, cmd.Execute())
-	require.True(t, got.WindowsReconstruct)
-	require.True(t, got.Push)
-	require.Equal(t, []string{"windows/amd64"}, got.Platforms)
 }

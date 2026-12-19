@@ -888,14 +888,22 @@ func DiscoverPlatformsFromReference(manifestRef string) ([]types.PatchPlatform, 
 
 // DiscoverPlatformsFromReferenceWithContext discovers platforms while honoring cancellation of local and remote lookups.
 func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef string) ([]types.PatchPlatform, error) {
+	platforms, _, err := DiscoverPlatformsAndRegistryImage(ctx, manifestRef)
+	return platforms, err
+}
+
+// DiscoverPlatformsAndRegistryImage returns the same platform discovery result
+// plus the exact image inspected for a standalone registry manifest. A local
+// image or an index (even with a single child) has no such registry image.
+func DiscoverPlatformsAndRegistryImage(ctx context.Context, manifestRef string) ([]types.PatchPlatform, v1.Image, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var platforms []types.PatchPlatform
 
 	ref, err := name.ParseReference(manifestRef)
 	if err != nil {
-		return nil, fmt.Errorf("error parsing reference %q: %w", manifestRef, err)
+		return nil, nil, fmt.Errorf("error parsing reference %q: %w", manifestRef, err)
 	}
 
 	// Prefer the local image store. Mutable tags and local references may name a
@@ -904,9 +912,10 @@ func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef 
 	// child of the referenced remote index; reconcile that single local platform
 	// with a remote index only after confirming the descriptor digest matches.
 	var desc *remote.Descriptor
+	var fromRegistry bool
 	if locals, ok, localErr := localImagePlatforms(ctx, manifestRef); ok {
 		if len(locals) == 0 {
-			return nil, fmt.Errorf("image %q found in local daemon but no usable platforms could be discovered", manifestRef)
+			return nil, nil, fmt.Errorf("image %q found in local daemon but no usable platforms could be discovered", manifestRef)
 		}
 		log.Debugf("Discovered %d platform(s) from local daemon for %s", len(locals), manifestRef)
 		for _, p := range locals {
@@ -925,27 +934,27 @@ func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef 
 			platforms = append(platforms, patchPlatform)
 		}
 		if len(platforms) > 1 {
-			return platforms, nil
+			return platforms, nil, nil
 		}
 
 		digestRef, immutable := ref.(name.Digest)
 		if !immutable {
-			return platforms, nil
+			return platforms, nil, nil
 		}
 
 		remoteDesc, remoteErr := GetVerifiedRemoteIndexWithContext(ctx, digestRef)
 		if remoteErr != nil {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			log.Debugf("Remote platform discovery failed for locally cached %s: %v", manifestRef, remoteErr)
-			return platforms, nil
+			return platforms, nil, nil
 		}
 		log.Debugf("Locally cached child masks the matching remote index for %s; using remote platform list", manifestRef)
 		desc = remoteDesc
 	} else {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if localErr != nil {
 			log.Debugf("Local platform discovery failed for %s: %v", manifestRef, localErr)
@@ -956,14 +965,15 @@ func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef 
 		desc, _, _, err = tryGetManifestFromLocal(ctx, ref)
 		if err != nil {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			log.Debugf("Failed to get manifest list from local daemon: %v", err)
 			log.Debugf("Falling back to remote registry for %s", manifestRef)
 			desc, err = getRemoteImageDescriptor(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithContext(ctx))
 			if err != nil {
-				return nil, fmt.Errorf("error fetching descriptor for %q from both local daemon and remote registry: %w", manifestRef, err)
+				return nil, nil, fmt.Errorf("error fetching descriptor for %q from both local daemon and remote registry: %w", manifestRef, err)
 			}
+			fromRegistry = desc.MediaType.IsImage()
 			log.Debugf("Successfully fetched descriptor from remote registry for %s", manifestRef)
 		} else {
 			log.Debugf("Successfully fetched descriptor from local daemon for %s", manifestRef)
@@ -973,26 +983,26 @@ func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef 
 	if desc.MediaType.IsIndex() {
 		index, err := desc.ImageIndex()
 		if err != nil {
-			return nil, fmt.Errorf("error getting image index %w", err)
+			return nil, nil, fmt.Errorf("error getting image index %w", err)
 		}
 
 		manifest, err := index.IndexManifest()
 		if err != nil {
-			return nil, fmt.Errorf("error getting manifest: %w", err)
+			return nil, nil, fmt.Errorf("error getting manifest: %w", err)
 		}
 
-		return platformsFromIndexManifest(manifest), nil
+		return platformsFromIndexManifest(manifest), nil, nil
 	}
 
 	// For single-platform images, try to get the image config to extract platform information
 	img, err := desc.Image()
 	if err != nil {
-		return nil, fmt.Errorf("error getting image %w", err)
+		return nil, nil, fmt.Errorf("error getting image %w", err)
 	}
 
 	config, err := img.ConfigFile()
 	if err != nil {
-		return nil, fmt.Errorf("error getting image config %w", err)
+		return nil, nil, fmt.Errorf("error getting image config %w", err)
 	}
 
 	// Extract platform from image config
@@ -1009,11 +1019,14 @@ func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef 
 		if platform.Architecture == arm64 && platform.Variant == "v8" {
 			platform.Variant = ""
 		}
-		return []types.PatchPlatform{platform}, nil
+		if !fromRegistry {
+			img = nil
+		}
+		return []types.PatchPlatform{platform}, img, nil
 	}
 
 	// return nil if platform information is not available
-	return nil, nil
+	return nil, nil, nil
 }
 
 // PlatformKey encodes the complete normalized identity for map lookups.

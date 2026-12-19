@@ -36,12 +36,12 @@ Multi-platform patching preserves platforms not listed above, including Windows.
 Windows containers [receive OS updates through new base images](https://learn.microsoft.com/virtualization/windowscontainers/deploy-containers/update-containers). From a Linux BuildKit worker, Copa can reconstruct a **single** `windows/amd64` Nano Server LTSC 2022 application on a newer `10.0.20348.x` revision without its Dockerfile or a Windows `RUN` step.
 
 ```bash
-COPA_EXPERIMENTAL=1 copa patch --windows-reconstruct \
+COPA_EXPERIMENTAL=1 copa patch \
   -i mcr.microsoft.com/dotnet/samples:aspnetapp-10.0-nanoserver-ltsc2022 \
   -t registry.example.com/team/aspnetapp:serviced --push
 ```
 
-Replace the destination with a repository you can read and push to. Use `--addr` to select a Linux BuildKit worker if needed. Both Copa and the worker need registry access. For an index, pass the specific Windows child manifest by digest, not the index tag. This mode writes a separate image and refuses to replace a destination index.
+With `COPA_EXPERIMENTAL=1`, `copa patch` detects Windows from the registry image configuration. No `--platform` or Windows-specific flag is required. Replace the destination with a repository you can read and push to. Use `--addr` to select a Linux BuildKit worker if needed. Both Copa and the worker need registry access. For an index, pass the specific Windows child manifest by digest, not the index tag. This mode writes a separate image and refuses to replace a destination index.
 
 - **Eligible applications:** use `WORKDIR C:\app` and copy the application only under that directory, on top of an identifiable Microsoft Nano Server, .NET runtime or ASP.NET Core 10.0.x Nano Server parent. Copa compares the actual layers with the historical Microsoft image. If the parent is no longer available or no longer matches, reconstruction stops. The experimental inspector accepts up to 65,536 payload paths, at most 260 bytes per tar path, and less than 256 MiB per uncompressed application or output layer.
 - **OS only:** Copa selects `mcr.microsoft.com/windows/nanoserver:ltsc2022-amd64` and pins it by digest. If the revision is already current, no image is pushed. For .NET, a Linux amd64 tool checks the official win-x64 runtime ZIP against Microsoft's SHA-512 release metadata before extraction. Copa keeps the installed runtime version and sets `PATH` and `DOTNET_ROOT` in the image environment instead of replaying registry changes.

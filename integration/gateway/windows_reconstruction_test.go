@@ -76,7 +76,7 @@ func TestWindowsReconstruction(t *testing.T) {
 func (s *windowsSample) reconstruct(ctx context.Context, t *testing.T, tag name.Tag) {
 	t.Helper()
 	command := cmd.NewPatchCmd()
-	command.SetArgs([]string{"--windows-reconstruct", "--addr", buildkitAddr, "--image", s.source, "--tag", tag.Name(), "--push", "--progress", "quiet"})
+	command.SetArgs([]string{"--addr", buildkitAddr, "--image", s.source, "--tag", tag.Name(), "--push", "--progress", "quiet"})
 	require.NoError(t, command.ExecuteContext(ctx))
 	t.Logf("pushed %s", tag.Name())
 	read := func(ref string) (v1.Image, *v1.ConfigFile) {

@@ -47,17 +47,21 @@ const (
 func windowsDestination(opts *types.Options) (name.Tag, error) {
 	switch {
 	case opts.Image == "" || opts.ConfigFile != "" || opts.ChartName != "" || opts.InputOCILayout != "" || opts.OCISource != nil:
-		return name.Tag{}, errors.New("--windows-reconstruct requires a single registry --image")
+		return name.Tag{}, errors.New("experimental Windows reconstruction requires a single registry --image")
 	case !opts.Push || opts.Loader != "" || opts.OCIDir != "":
-		return name.Tag{}, errors.New("--windows-reconstruct requires --push and does not support --loader or --oci-dir")
+		return name.Tag{}, errors.New("experimental Windows reconstruction requires --push and does not support --loader or --oci-dir")
 	case len(opts.Platforms) > 0 && (len(opts.Platforms) != 1 || opts.Platforms[0] != windowsPlatform):
-		return name.Tag{}, errors.New("--windows-reconstruct supports only --platform windows/amd64")
+		return name.Tag{}, errors.New("experimental Windows reconstruction supports only --platform windows/amd64")
 	case opts.Report != "" || opts.Output != "" || opts.IgnoreError || opts.ExitOnEOL || opts.ChiselRelease != "":
-		return name.Tag{}, errors.New("--windows-reconstruct does not support reports, VEX, --ignore-errors, --exit-on-eol or --chisel-release")
+		return name.Tag{}, errors.New("experimental Windows reconstruction does not support reports, VEX, --ignore-errors, --exit-on-eol or --chisel-release")
 	case (opts.PkgTypes != "" && opts.PkgTypes != utils.PkgTypeOS) || opts.LibraryPatchLevel != "" || opts.ToolchainPatchLevel != "" || opts.GoVCSURL != "":
-		return name.Tag{}, errors.New("--windows-reconstruct supports only OS servicing; library and toolchain updates are not supported")
+		return name.Tag{}, errors.New("experimental Windows reconstruction supports only OS servicing; library and toolchain updates are not supported")
+	case opts.WorkingFolder != "" || opts.EOLAPIBaseURL != "" || opts.ForceCompression || (opts.Compression != "" && opts.Compression != DefaultLocalExportCompression):
+		return name.Tag{}, errors.New("experimental Windows reconstruction does not support working folders, EOL overrides or export compression options")
+	case (opts.Scanner != "" && opts.Scanner != "trivy") || (opts.Format != "" && opts.Format != "openvex"):
+		return name.Tag{}, errors.New("experimental Windows reconstruction does not support scanner or VEX format overrides")
 	case strings.Contains(opts.PatchedTag, "@"):
-		return name.Tag{}, errors.New("--windows-reconstruct requires a tagged destination, not a digest")
+		return name.Tag{}, errors.New("experimental Windows reconstruction requires a tagged destination, not a digest")
 	}
 	input, repo, tag, err := resolvePatchNames(opts)
 	if err != nil {
@@ -110,6 +114,14 @@ func readWindowsImage(ctx context.Context, locator string) (*windowsImage, error
 	if err != nil {
 		return nil, err
 	}
+	return windowsImageFromManifest(ref, img)
+}
+
+func windowsImageFromManifest(ref name.Reference, img v1.Image) (*windowsImage, error) {
+	dgst, err := img.Digest()
+	if err != nil {
+		return nil, err
+	}
 	m, err := img.Manifest()
 	if err != nil {
 		return nil, err
@@ -133,10 +145,10 @@ func readWindowsImage(ctx context.Context, locator string) (*windowsImage, error
 	if err != nil {
 		return nil, err
 	}
-	return &windowsImage{ref: ref.Context().Digest(desc.Digest.String()), image: img, manifest: m, config: cfg, revision: revision}, nil
+	return &windowsImage{ref: ref.Context().Digest(dgst.String()), image: img, manifest: m, config: cfg, revision: revision}, nil
 }
 
-func reconstructWindows(ctx context.Context, opts *types.Options) error {
+func reconstructWindows(ctx context.Context, opts *types.Options, img v1.Image) error {
 	out, err := windowsDestination(opts)
 	if err != nil {
 		return err
@@ -148,9 +160,13 @@ func reconstructWindows(ctx context.Context, opts *types.Options) error {
 		return err
 	}
 	if policy != nil {
-		return errors.New("--windows-reconstruct does not support BuildKit source policies")
+		return errors.New("experimental Windows reconstruction does not support BuildKit source policies")
 	}
-	src, err := readWindowsImage(ctx, opts.Image)
+	ref, err := name.ParseReference(opts.Image)
+	if err != nil {
+		return err
+	}
+	src, err := windowsImageFromManifest(ref, img)
 	if err != nil {
 		return err
 	}

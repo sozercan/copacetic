@@ -62,7 +62,7 @@ func patchMultiPlatformImage(
 			}
 		} else {
 			var err error
-			platforms, err = discoverPlatformsForOptions(ctx, opts)
+			platforms, err = discoverOCIPlatforms(ctx, opts)
 			if err != nil {
 				return err
 			}

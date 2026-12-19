@@ -10,6 +10,7 @@ import (
 
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	buildkitclient "github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/util/progress/progressui"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -135,12 +136,6 @@ func waitForPatchShutdown(done <-chan error, canceled bool) (bool, error) {
 
 // patchWithContext orchestrates the main patching workflow.
 func patchWithContext(ctx context.Context, opts *types.Options) error {
-	// Windows reconstruction pins registry manifests before the Linux-specific
-	// platform discovery, source recovery, and package manager paths.
-	if opts.WindowsReconstruct {
-		return reconstructWindows(ctx, opts)
-	}
-
 	// A source policy can select a different registry or daemon input. Layout
 	// input is read only from the layout, where Image only selects an image,
 	// so the policy applies to its tooling sources but not to that selector.
@@ -232,7 +227,13 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	// Handle empty report path - check if image is manifest list or single platform
 	if reportPath == "" {
 		// Discover platforms from the image reference to determine if it's multi-platform
-		discoveredPlatforms, err := discoverPlatformsForOptions(ctx, opts)
+		var discoveredPlatforms []types.PatchPlatform
+		var registryImage v1.Image
+		if opts.OCISource == nil {
+			discoveredPlatforms, registryImage, err = buildkit.DiscoverPlatformsAndRegistryImage(ctx, image)
+		} else {
+			discoveredPlatforms, err = discoverOCIPlatforms(ctx, opts)
+		}
 		if err != nil {
 			if opts.OCISource != nil {
 				return fmt.Errorf("discover platforms in OCI layout input: %w", err)
@@ -267,6 +268,18 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 				err = exportSinglePlatformOCI(ctx, opts, result, &patchPlatform)
 			}
 			return err
+		}
+
+		// Use the registry snapshot that established the platform. Never resolve a
+		// mutable tag again or substitute a remote image for a local one.
+		if opts.OCISource == nil && len(discoveredPlatforms) == 1 && discoveredPlatforms[0].OS == windowsOS {
+			if os.Getenv("COPA_EXPERIMENTAL") != "1" {
+				return errors.New("patching a Windows image is experimental; set COPA_EXPERIMENTAL=1")
+			}
+			if registryImage == nil {
+				return errors.New("expected a single Windows registry manifest, not a local image or index; use the windows/amd64 child digest")
+			}
+			return reconstructWindows(ctx, opts, registryImage)
 		}
 
 		if len(discoveredPlatforms) <= 1 {
@@ -350,7 +363,7 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	}
 	var patchPlatform types.PatchPlatform
 	if opts.OCISource != nil {
-		discoveredPlatforms, discoverErr := discoverPlatformsForOptions(ctx, opts)
+		discoveredPlatforms, discoverErr := discoverOCIPlatforms(ctx, opts)
 		if discoverErr != nil {
 			return fmt.Errorf("discover platforms in OCI layout input: %w", discoverErr)
 		}
@@ -389,10 +402,7 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	return err
 }
 
-func discoverPlatformsForOptions(ctx context.Context, opts *types.Options) ([]types.PatchPlatform, error) {
-	if opts.OCISource == nil {
-		return buildkit.DiscoverPlatformsFromReferenceWithContext(ctx, opts.Image)
-	}
+func discoverOCIPlatforms(ctx context.Context, opts *types.Options) ([]types.PatchPlatform, error) {
 	discovered, err := opts.OCISource.Platforms(ctx)
 	if err != nil {
 		return nil, err

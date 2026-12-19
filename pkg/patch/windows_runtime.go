@@ -36,7 +36,7 @@ func windowsParent(cfg *v1.ConfigFile) (string, *windowsRuntime, error) {
 	// The Linux Dockerfile frontend stores WORKDIR C:/app without a drive.
 	wd := strings.ReplaceAll(cfg.Config.WorkingDir, "/", `\`)
 	if (!strings.EqualFold(wd, `C:\app`) && !strings.EqualFold(wd, `\app`)) || len(cfg.Config.Volumes) > 0 || len(cfg.Config.OnBuild) > 0 {
-		return "", nil, errors.New(`--windows-reconstruct requires WORKDIR C:\app and no VOLUME or ONBUILD instructions`)
+		return "", nil, errors.New(`experimental Windows reconstruction requires WORKDIR C:\app and no VOLUME or ONBUILD instructions`)
 	}
 	env := map[string]string{}
 	for _, e := range cfg.Config.Env {
