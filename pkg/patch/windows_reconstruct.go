@@ -41,6 +41,11 @@ const (
 	windowsPlatform = windowsOS + "/" + windowsArch
 )
 
+var (
+	errWindowsSingleManifest = errors.New("expected a single Windows registry manifest, not a local image or index; use the windows/amd64 child digest")
+	errWindowsHostProcess    = errors.New("dedicated Windows HostProcess base detected: no container OS to patch; apply Windows updates to the host instead")
+)
+
 // Windows has no in-container OS package update operation. This path is
 // deliberately separate from Linux discovery and never flattens an index.
 func windowsDestination(opts *types.Options) (name.Tag, error) {
@@ -160,18 +165,62 @@ func windowsImageFromManifest(ref name.Reference, img v1.Image) (*windowsImage, 
 	if cfg.RootFS.Type != "layers" || len(cfg.RootFS.DiffIDs) != len(m.Layers) {
 		return nil, fmt.Errorf("inconsistent rootfs for %s", ref)
 	}
-	version, err := parseWindowsVersion(cfg)
+	win := &windowsImage{ref: ref.Context().Digest(dgst.String()), image: img, manifest: m, config: cfg}
+	if isHostProcessCandidate(cfg) {
+		// Verify the actual uncompressed base, including when a builder
+		// recompressed it. A config's claimed DiffID alone is not evidence.
+		const limit = 1 << 20 // Both known base layers expand to just 20 KiB.
+		if m.Layers[0].Size > limit {
+			return nil, errors.New("claimed Windows base layer exceeds the 1 MiB verification limit")
+		}
+		if err := checkWindowsLayer(win, 0, limit, nil); err != nil {
+			return nil, fmt.Errorf("verify Windows base layer: %w", err)
+		}
+		return nil, errWindowsHostProcess
+	}
+	win.version, err = parseWindowsVersion(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &windowsImage{ref: ref.Context().Digest(dgst.String()), image: img, manifest: m, config: cfg, version: version}, nil
+	return win, nil
 }
 
-func reconstructWindows(ctx context.Context, opts *types.Options, img v1.Image) error {
-	out, err := windowsDestination(opts)
-	if err != nil {
-		return err
+// These are the first layer DiffIDs of Microsoft's windows/amd64 images at
+// mcr.microsoft.com/oss/kubernetes/windows-host-process-containers-base-image.
+// Neither os.version nor a pod's isolation mode identifies the image's base.
+func isHostProcessCandidate(cfg *v1.ConfigFile) bool {
+	if cfg.OS != windowsOS || cfg.Architecture != windowsArch || len(cfg.RootFS.DiffIDs) == 0 {
+		return false
 	}
+	switch cfg.RootFS.DiffIDs[0].String() {
+	case "sha256:cbc4a3699674b610fab016be86692d5538ea23f18436375ec6cb9f5fa9a621a4", // v0.1.0
+		"sha256:f2784c8bc8525977aef9b6cd74e9a899274db7d82cd4b028e0ae049270927585": // v1.0.0
+		return true
+	}
+	return false
+}
+
+// A single Windows platform may be accompanied by attestations. Inspect its
+// pinned child only to diagnose a HostProcess base, never to flatten the index.
+func windowsIndexError(ctx context.Context, ref name.Reference, index *v1.IndexManifest) error {
+	for _, child := range index.Manifests {
+		p := child.Platform
+		if p == nil || p.OS != windowsOS || p.Architecture != windowsArch || !child.MediaType.IsImage() {
+			continue
+		}
+		_, err := readWindowsImage(ctx, ref.Context().Digest(child.Digest.String()).Name())
+		if errors.Is(err, errWindowsHostProcess) {
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %w", errWindowsSingleManifest, err)
+		}
+		break
+	}
+	return errWindowsSingleManifest
+}
+
+func reconstructWindows(ctx context.Context, opts *types.Options, source *buildkit.RegistrySnapshot) error {
 	// A conversion of an already checked image or runtime would invalidate
 	// the inspection. Don't bypass policy on registry reads outside BuildKit.
 	policy, err := readSourcePolicy()
@@ -185,7 +234,14 @@ func reconstructWindows(ctx context.Context, opts *types.Options, img v1.Image) 
 	if err != nil {
 		return err
 	}
-	src, err := windowsImageFromManifest(ref, img)
+	if source.Index != nil {
+		return windowsIndexError(ctx, ref, source.Index)
+	}
+	src, err := windowsImageFromManifest(ref, source.Image)
+	if err != nil {
+		return err
+	}
+	out, err := windowsDestination(opts)
 	if err != nil {
 		return err
 	}

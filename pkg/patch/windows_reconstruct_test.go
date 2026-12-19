@@ -55,6 +55,41 @@ func TestWindowsRegistryDispatch(t *testing.T) {
 	require.ErrorContains(t, patchWithContext(t.Context(), opts), "child digest")
 }
 
+func TestWindowsHostProcessBase(t *testing.T) {
+	src := windowsTestImage(t, 999, static.NewLayer([]byte("not a Microsoft base"), v1types.OCIUncompressedLayer), windowsTestAppLayer(t))
+	cfg := src.config.DeepCopy()
+	cfg.OSVersion = ""
+	cfg.Config.Entrypoint = []string{"windows_exporter.exe"}
+	cfg.Config.Labels = map[string]string{"org.opencontainers.image.base.name": "mcr.microsoft.com/oss/kubernetes/windows-host-process-containers-base-image:v1.0.0"}
+	require.False(t, isHostProcessCandidate(cfg), "neither missing os.version, image labels nor the executable identify a base")
+	unknown, err := mutate.ConfigFile(src.image, cfg)
+	require.NoError(t, err)
+	_, err = windowsImageFromManifest(src.ref, unknown)
+	require.ErrorContains(t, err, "expected windows/amd64 LTSC")
+
+	for _, pin := range []string{
+		"sha256:cbc4a3699674b610fab016be86692d5538ea23f18436375ec6cb9f5fa9a621a4",
+		"sha256:f2784c8bc8525977aef9b6cd74e9a899274db7d82cd4b028e0ae049270927585",
+	} {
+		base, err := v1.NewHash(pin)
+		require.NoError(t, err)
+		candidate := cfg.DeepCopy()
+		candidate.RootFS.DiffIDs[1] = base
+		require.False(t, isHostProcessCandidate(candidate), "only the first layer can be the base")
+		candidate.RootFS.DiffIDs[0] = base
+		require.True(t, isHostProcessCandidate(candidate))
+		forged, err := mutate.ConfigFile(src.image, candidate)
+		require.NoError(t, err)
+		_, err = windowsImageFromManifest(src.ref, forged)
+		require.ErrorContains(t, err, "unexpected Windows layer DiffID")
+		require.NotErrorIs(t, err, errWindowsHostProcess)
+		candidate.OSVersion = src.config.OSVersion
+		require.True(t, isHostProcessCandidate(candidate), "version metadata cannot override the verified base")
+		candidate.OS = "linux"
+		require.False(t, isHostProcessCandidate(candidate))
+	}
+}
+
 func TestWindowsDestination(t *testing.T) {
 	for _, tc := range []struct {
 		name string

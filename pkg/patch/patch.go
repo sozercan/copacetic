@@ -10,7 +10,6 @@ import (
 
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	buildkitclient "github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/util/progress/progressui"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -228,9 +227,9 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	if reportPath == "" {
 		// Discover platforms from the image reference to determine if it's multi-platform
 		var discoveredPlatforms []types.PatchPlatform
-		var registryImage v1.Image
+		var registry *buildkit.RegistrySnapshot
 		if opts.OCISource == nil {
-			discoveredPlatforms, registryImage, err = buildkit.DiscoverPlatformsAndRegistryImage(ctx, image)
+			discoveredPlatforms, registry, err = buildkit.DiscoverPlatformsAndRegistrySource(ctx, image)
 		} else {
 			discoveredPlatforms, err = discoverOCIPlatforms(ctx, opts)
 		}
@@ -276,10 +275,10 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 			if os.Getenv("COPA_EXPERIMENTAL") != "1" {
 				return errors.New("patching a Windows image is experimental; set COPA_EXPERIMENTAL=1")
 			}
-			if registryImage == nil {
-				return errors.New("expected a single Windows registry manifest, not a local image or index; use the windows/amd64 child digest")
+			if registry == nil {
+				return errWindowsSingleManifest
 			}
-			return reconstructWindows(ctx, opts, registryImage)
+			return reconstructWindows(ctx, opts, registry)
 		}
 
 		if len(discoveredPlatforms) <= 1 {
@@ -513,6 +512,8 @@ func getErrorInfo(err error) tui.ErrorInfo {
 
 	// Check for common error patterns and provide helpful hints
 	switch {
+	case errors.Is(err, errWindowsHostProcess):
+		return tui.ErrorInfo{Title: "OS patching not applicable", Message: errStr}
 	case containsIgnoreCase(errStr, "no updates found"):
 		return tui.ErrorInfo{
 			Title:   "No Updates Available",

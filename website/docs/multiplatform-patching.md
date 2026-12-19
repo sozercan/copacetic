@@ -59,6 +59,12 @@ Server Core images are several gigabytes. On a cold worker, allow room for both 
 
 Copa uploads by digest, then checks the base, application settings, and file contents before assigning the destination tag. A failed check can leave an untagged manifest in the destination repository. **Test startup, permissions, and application health on Windows and rescan before deployment.** Image reconstruction does not verify runtime compatibility or certify that specific CVEs were fixed.
 
+### Windows HostProcess images
+
+[HostProcess containers](https://kubernetes.io/docs/tasks/configure-pod-container/create-hostprocess-pod/) use the Windows host's OS. When Copa verifies the first layer of [Microsoft's dedicated HostProcess base](https://github.com/microsoft/windows-host-process-containers-base-image) (v0.1.0 or v1.0.0), it stops with a nonzero exit code and directs you to update the Windows host. It does not start a build, publish an image, or update the application binary.
+
+This check also works for a registry index with a single Windows platform plus attestations. In a mixed index, Copa preserves the HostProcess image unchanged when patching Linux siblings. A missing `os.version` alone does not identify the base. Copa cannot infer a pod's isolation mode from an ordinary Nano Server or Server Core image.
+
 ## Multi-Platform Patching Strategies
 
 Copa offers several approaches for multi-platform patching, each optimized for different use cases:

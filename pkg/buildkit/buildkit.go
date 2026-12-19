@@ -888,14 +888,20 @@ func DiscoverPlatformsFromReference(manifestRef string) ([]types.PatchPlatform, 
 
 // DiscoverPlatformsFromReferenceWithContext discovers platforms while honoring cancellation of local and remote lookups.
 func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef string) ([]types.PatchPlatform, error) {
-	platforms, _, err := DiscoverPlatformsAndRegistryImage(ctx, manifestRef)
+	platforms, _, err := DiscoverPlatformsAndRegistrySource(ctx, manifestRef)
 	return platforms, err
 }
 
-// DiscoverPlatformsAndRegistryImage returns the same platform discovery result
-// plus the exact image inspected for a standalone registry manifest. A local
-// image or an index (even with a single child) has no such registry image.
-func DiscoverPlatformsAndRegistryImage(ctx context.Context, manifestRef string) ([]types.PatchPlatform, v1.Image, error) {
+// RegistrySnapshot contains the standalone image or index inspected during
+// discovery. Keep them distinct even when an index has just one platform.
+type RegistrySnapshot struct {
+	Image v1.Image
+	Index *v1.IndexManifest
+}
+
+// DiscoverPlatformsAndRegistrySource also returns the registry snapshot so
+// callers need not resolve a mutable tag again. Local sources have no snapshot.
+func DiscoverPlatformsAndRegistrySource(ctx context.Context, manifestRef string) ([]types.PatchPlatform, *RegistrySnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -952,6 +958,7 @@ func DiscoverPlatformsAndRegistryImage(ctx context.Context, manifestRef string) 
 		}
 		log.Debugf("Locally cached child masks the matching remote index for %s; using remote platform list", manifestRef)
 		desc = remoteDesc
+		fromRegistry = true
 	} else {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -973,7 +980,7 @@ func DiscoverPlatformsAndRegistryImage(ctx context.Context, manifestRef string) 
 			if err != nil {
 				return nil, nil, fmt.Errorf("error fetching descriptor for %q from both local daemon and remote registry: %w", manifestRef, err)
 			}
-			fromRegistry = desc.MediaType.IsImage()
+			fromRegistry = true
 			log.Debugf("Successfully fetched descriptor from remote registry for %s", manifestRef)
 		} else {
 			log.Debugf("Successfully fetched descriptor from local daemon for %s", manifestRef)
@@ -991,7 +998,11 @@ func DiscoverPlatformsAndRegistryImage(ctx context.Context, manifestRef string) 
 			return nil, nil, fmt.Errorf("error getting manifest: %w", err)
 		}
 
-		return platformsFromIndexManifest(manifest), nil, nil
+		platforms = platformsFromIndexManifest(manifest)
+		if fromRegistry {
+			return platforms, &RegistrySnapshot{Index: manifest}, nil
+		}
+		return platforms, nil, nil
 	}
 
 	// For single-platform images, try to get the image config to extract platform information
@@ -1019,10 +1030,10 @@ func DiscoverPlatformsAndRegistryImage(ctx context.Context, manifestRef string) 
 		if platform.Architecture == arm64 && platform.Variant == "v8" {
 			platform.Variant = ""
 		}
-		if !fromRegistry {
-			img = nil
+		if fromRegistry && desc.MediaType.IsImage() {
+			return []types.PatchPlatform{platform}, &RegistrySnapshot{Image: img}, nil
 		}
-		return []types.PatchPlatform{platform}, img, nil
+		return []types.PatchPlatform{platform}, nil, nil
 	}
 
 	// return nil if platform information is not available

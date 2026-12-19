@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
@@ -55,6 +57,20 @@ func TestWindowsReconstruction(t *testing.T) {
 			require.Equal(t, "linux", platform.OS, "this experiment requires a Linux-only builder")
 		}
 	}
+
+	t.Run("hostprocess", func(t *testing.T) {
+		// Windows Exporter 0.32.2 has one Windows image plus an attestation.
+		const source = "ghcr.io/prometheus-community/windows-exporter@sha256:8c6c3ee99fe76a53d5c00834cf6b278daca1011e4de9fe5306b731e51d5f030c"
+		tag := repo.Tag(fmt.Sprintf("hostprocess-%d", time.Now().UnixNano()))
+		command := cmd.NewPatchCmd()
+		command.SilenceUsage = true
+		command.SetArgs([]string{"--image", source, "--tag", tag.Name(), "--push", "--progress", "quiet"})
+		require.ErrorContains(t, command.ExecuteContext(ctx), "Windows HostProcess base detected")
+		_, err := remote.Head(tag, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
+		var registryErr *transport.Error
+		require.ErrorAs(t, err, &registryErr)
+		require.Equal(t, http.StatusNotFound, registryErr.StatusCode, "must not publish a HostProcess result")
+	})
 
 	for _, sample := range []windowsSample{
 		{
