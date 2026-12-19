@@ -151,7 +151,7 @@ func TestWindowsParent(t *testing.T) {
 		require.Error(t, err)
 	}
 	cfg.Config = v1.Config{WorkingDir: `C:\Windows`}
-	_, err = windowsRuntimeFromConfig(cfg)
+	_, err = windowsLayout(&cfg.Config, false)
 	require.ErrorContains(t, err, "WORKDIR")
 }
 
@@ -181,30 +181,31 @@ func windowsTestHeader(name string) *tar.Header {
 }
 
 func TestWindowsAppFiles(t *testing.T) {
-	files := windowsFiles{}
+	layout := windowsAppLayout{dir: "Files/app"}
+	files := &windowsFiles{}
 	h := windowsTestHeader("Files/app/foo.exe")
-	require.NoError(t, files.add(h, strings.NewReader("app"), appLayer))
-	require.Equal(t, digest.FromString("app"), files["FILES/APP/FOO.EXE"].hash)
+	require.NoError(t, files.add(h, strings.NewReader("app"), appLayer, layout))
+	require.Equal(t, digest.FromString("app"), files.entries["FILES/APP/FOO.EXE"].hash)
 	for _, p := range []string{
 		"Files/app/FOO.EXE", "Files/app/../Windows/foo", "Files/app/x:stream", "Files/app/.wh.config",
 		`Files/app/dir\file`, "Files/app/trailing.", "Files/Program Files/dotnet/dotnet.exe", "Files/Windows/System32/file", "Hives/System_Delta", "UtilityVM/x",
 	} {
-		require.Error(t, files.add(windowsTestHeader(p), strings.NewReader("app"), appLayer), p)
+		require.Error(t, files.add(windowsTestHeader(p), strings.NewReader("app"), appLayer, layout), p)
 	}
-	require.Error(t, files.add(windowsTestHeader("Files/app/"+strings.Repeat("a", maxWindowsPath)), strings.NewReader("app"), appLayer))
-	require.Contains(t, files, "FILES/APP")
+	require.Error(t, files.add(windowsTestHeader("Files/app/"+strings.Repeat("a", maxWindowsPath)), strings.NewReader("app"), appLayer, layout))
+	require.Contains(t, files.entries, "FILES/APP")
 	h = windowsTestHeader("Files/app/sparse.dat")
 	h.PAXRecords["GNU.sparse.map"] = "0,1"
-	require.ErrorContains(t, files.add(h, nil, appLayer), "sparse")
+	require.ErrorContains(t, files.add(h, nil, appLayer, layout), "sparse")
 	h = windowsTestHeader("Files/app/new.exe")
 	h.PAXRecords["MSWINDOWS.rawsd"] = "custom"
-	require.ErrorContains(t, files.add(h, strings.NewReader("app"), appLayer), "ACL")
+	require.ErrorContains(t, files.add(h, strings.NewReader("app"), appLayer, layout), "ACL")
 	h.Typeflag = tar.TypeSymlink
-	require.ErrorContains(t, files.add(h, nil, appLayer), "links")
+	require.ErrorContains(t, files.add(h, nil, appLayer, layout), "links")
 	h = windowsTestHeader("Hives/System_Delta")
 	h.Size = 8192
-	require.ErrorContains(t, files.add(h, bytes.NewReader(make([]byte, 8192)), appLayer), "registry")
-	require.Error(t, files.add(h, nil, outputLayer))
+	require.ErrorContains(t, files.add(h, bytes.NewReader(make([]byte, 8192)), appLayer, layout), "registry")
+	require.Error(t, files.add(h, nil, outputLayer, layout))
 }
 
 // The fixture records only nonzero 32-byte blocks (offset: hex) of the two

@@ -13,7 +13,10 @@ import (
 
 // A COPY-only application is identified from the actual layer contents, not
 // from image history (which can be incomplete or arbitrary text).
-type windowsFiles map[string]windowsFile
+type windowsFiles struct {
+	entries      map[string]windowsFile
+	minLayerSize int64
+}
 
 type windowsFile struct {
 	path string
@@ -26,12 +29,11 @@ const (
 	appLayer windowsLayerKind = iota
 	runtimeLayer
 	outputLayer
-	maxWindowsLayer = 256 << 20
+	maxWindowsLayer = 512 << 20
 	// Limit both path length and entry count across all layers. This bounds
 	// retained path bytes even for compressed tar archives with long PAX names.
 	maxWindowsPath    = 260
 	maxWindowsEntries = 65536
-	appDir            = "Files/app"
 	dotnetDir         = "Files/Program Files/dotnet"
 )
 
@@ -62,19 +64,19 @@ func verifyWindowsParent(src, parent *windowsImage, family windowsFamily) error 
 	return nil
 }
 
-func inspectWindowsApp(src *windowsImage, start int) (windowsFiles, error) {
-	files := windowsFiles{}
+func inspectWindowsApp(src *windowsImage, start int, layout windowsAppLayout) (*windowsFiles, error) {
+	files := &windowsFiles{}
 	for i := start; i < len(src.manifest.Layers); i++ {
-		if err := readWindowsLayer(src, i, files, appLayer); err != nil {
+		if err := readWindowsLayer(src, i, files, appLayer, layout); err != nil {
 			return nil, fmt.Errorf("unsupported Windows app layer %d: %w", i, err)
 		}
 	}
-	for _, entry := range files {
+	for _, entry := range files.entries {
 		if entry.hash != "" {
 			return files, nil
 		}
 	}
-	return nil, errors.New(`no application files found under C:\app`)
+	return nil, errors.New("no application files found in the Windows payload")
 }
 
 func checkWindowsLayer(img *windowsImage, i int, maxBytes int64, inspect func(*tar.Reader) error) error {
@@ -87,20 +89,23 @@ func checkWindowsLayer(img *windowsImage, i int, maxBytes int64, inspect func(*t
 		return err
 	}
 	defer r.Close()
-	limit := &io.LimitedReader{R: r, N: maxBytes}
+	limit := &io.LimitedReader{R: r, N: maxBytes + 1}
 	diff := digest.Canonical.Digester()
 	stream := io.TeeReader(limit, diff.Hash())
 	if inspect != nil {
-		if err := inspect(tar.NewReader(stream)); err != nil {
-			return err
-		}
+		err = inspect(tar.NewReader(stream))
 	}
-	// Include tar end markers and padding in the DiffID.
-	if _, err := io.Copy(io.Discard, stream); err != nil {
-		return err
+	// Include tar end markers and padding in the DiffID. Read one byte
+	// beyond the cap so a limit reached mid-file is not reported as a
+	// truncated archive, while a genuinely short stream keeps its error.
+	if err == nil {
+		_, err = io.Copy(io.Discard, stream)
 	}
 	if limit.N == 0 {
-		return errors.New("uncompressed Windows layer exceeds inspection limit")
+		return fmt.Errorf("uncompressed Windows layer exceeds the %d MiB inspection limit", maxBytes>>20)
+	}
+	if err != nil {
+		return err
 	}
 	if diff.Digest().String() != img.config.RootFS.DiffIDs[i].String() {
 		return errors.New("unexpected Windows layer DiffID")
@@ -108,7 +113,7 @@ func checkWindowsLayer(img *windowsImage, i int, maxBytes int64, inspect func(*t
 	return nil
 }
 
-func readWindowsLayer(img *windowsImage, i int, files windowsFiles, kind windowsLayerKind) error {
+func readWindowsLayer(img *windowsImage, i int, files *windowsFiles, kind windowsLayerKind, layout windowsAppLayout) error {
 	return checkWindowsLayer(img, i, maxWindowsLayer, func(tr *tar.Reader) error {
 		for {
 			h, err := tr.Next()
@@ -118,14 +123,14 @@ func readWindowsLayer(img *windowsImage, i int, files windowsFiles, kind windows
 			if err != nil {
 				return err
 			}
-			if err := files.add(h, tr, kind); err != nil {
+			if err := files.add(h, tr, kind, layout); err != nil {
 				return fmt.Errorf("%q: %w", h.Name, err)
 			}
 		}
 	})
 }
 
-func (files windowsFiles) add(h *tar.Header, r io.Reader, kind windowsLayerKind) error {
+func (files *windowsFiles) add(h *tar.Header, r io.Reader, kind windowsLayerKind, layout windowsAppLayout) error {
 	// A sparse file can expand beyond the enclosing tar stream limit.
 	for key := range h.PAXRecords {
 		if strings.HasPrefix(key, "GNU.sparse.") {
@@ -152,7 +157,7 @@ func (files windowsFiles) add(h *tar.Header, r io.Reader, kind windowsLayerKind)
 	if strings.HasPrefix(name, "Hives/") && !dir && kind != outputLayer {
 		return checkWindowsHive(name, h.Size, r)
 	}
-	isApp := kind != runtimeLayer && (name == appDir && dir || strings.HasPrefix(name, appDir+"/"))
+	isApp := kind != runtimeLayer && layout.allows(name, dir)
 	isRuntime := kind != appLayer && (name == dotnetDir && dir || strings.HasPrefix(name, dotnetDir+"/"))
 	if !isApp && !isRuntime {
 		return errors.New("unexpected file outside the allowed Windows payload")
@@ -187,27 +192,42 @@ func (files windowsFiles) add(h *tar.Header, r io.Reader, kind windowsLayerKind)
 		return files.record(name, "")
 	}
 	if h.Size < 0 || h.Size > maxWindowsLayer {
-		return errors.New("file exceeds inspection limit")
+		return fmt.Errorf("file exceeds the %d MiB inspection limit", maxWindowsLayer>>20)
+	}
+	// BuildKit combines the app and runtime into one tar. Count each file's
+	// header and padded body across all COPY layers before building. The
+	// exported layer check also covers directories, PAX records and padding.
+	const block = 512
+	entrySize := block + (h.Size+block-1)/block*block
+	if files.minLayerSize+entrySize > maxWindowsLayer {
+		return fmt.Errorf("combined Windows application and runtime exceed the %d MiB output layer limit", maxWindowsLayer>>20)
 	}
 	d, err := digest.FromReader(r)
 	if err != nil {
 		return err
 	}
-	return files.record(name, d)
+	if err := files.record(name, d); err != nil {
+		return err
+	}
+	files.minLayerSize += entrySize
+	return nil
 }
 
-func (files windowsFiles) record(name string, hash digest.Digest) error {
+func (files *windowsFiles) record(name string, hash digest.Digest) error {
 	key := strings.ToUpper(name)
-	if prev, exists := files[key]; exists {
+	if prev, exists := files.entries[key]; exists {
 		if prev.path == name && prev.hash == "" && hash == "" {
 			return nil
 		}
 		return errors.New("overlapping Windows payload paths")
 	}
-	if len(files) >= maxWindowsEntries {
+	if len(files.entries) >= maxWindowsEntries {
 		return errors.New("too many Windows payload entries")
 	}
-	files[key] = windowsFile{strings.Clone(name), hash}
+	if files.entries == nil {
+		files.entries = make(map[string]windowsFile)
+	}
+	files.entries[key] = windowsFile{strings.Clone(name), hash}
 	return nil
 }
 

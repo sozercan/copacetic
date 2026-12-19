@@ -146,6 +146,13 @@ func windowsImageFromManifest(ref name.Reference, img v1.Image) (*windowsImage, 
 			return nil, fmt.Errorf("unsupported or foreign Windows layer %s", layer.Digest)
 		}
 	}
+	raw, err := img.RawConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	if err := validateWindowsConfigKeys(raw, true); err != nil {
+		return nil, fmt.Errorf("validate Windows configuration for %s: %w", ref, err)
+	}
 	cfg, err := img.ConfigFile()
 	if err != nil {
 		return nil, err
@@ -260,12 +267,15 @@ func checkWindowsTag(ctx context.Context, out name.Tag) error {
 }
 
 type windowsPlan struct {
-	base    *windowsImage
-	source  *windowsImage
-	config  *v1.ConfigFile
-	payload windowsFiles
-	runtime *windowsRuntime
-	origin  map[string]string
+	layout       windowsAppLayout
+	appPaths     []string
+	parentLayers int
+	base         *windowsImage
+	source       *windowsImage
+	config       *v1.ConfigFile
+	payload      *windowsFiles
+	runtime      *windowsRuntime
+	origin       map[string]string
 }
 
 // Nano Server and Server Core have the same build and revision numbers.
@@ -373,10 +383,18 @@ func prepareWindows(ctx context.Context, src, base, parent *windowsImage, family
 	if family.dotnetFlavor == "nanoserver" && (len(src.config.OSFeatures) != 0 || len(parent.config.OSFeatures) != 0 || len(base.config.OSFeatures) != 0) {
 		return nil, errors.New("unexpected win32k feature on Nano Server")
 	}
+	layout, err := windowsLayout(&src.config.Config, runtime != nil)
+	if err != nil {
+		return nil, err
+	}
 	if err := verifyWindowsParent(src, parent, family); err != nil {
 		return nil, err
 	}
-	payload, err := inspectWindowsApp(src, len(parent.manifest.Layers))
+	payload, err := inspectWindowsApp(src, len(parent.manifest.Layers), layout)
+	if err != nil {
+		return nil, err
+	}
+	appPaths, err := layout.copyPaths(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -413,18 +431,60 @@ func prepareWindows(ctx context.Context, src, base, parent *windowsImage, family
 	if runtime != nil {
 		cfg.Config.Env = append(cfg.Config.Env, `DOTNET_ROOT=C:\Program Files\dotnet`, "PATH="+family.dotnetPath)
 	}
-	return &windowsPlan{base: base, source: src, config: cfg, runtime: runtime, origin: origin, payload: payload}, nil
+	return &windowsPlan{
+		base: base, source: src, config: cfg, runtime: runtime, origin: origin, payload: payload,
+		layout: layout, appPaths: appPaths, parentLayers: len(parent.manifest.Layers),
+	}, nil
 }
 
 func (p *windowsPlan) state() llb.State {
 	platform := llb.Platform(specs.Platform{OS: windowsOS, Architecture: windowsArch})
 	app := llb.Image(p.source.ref.Name(), platform)
-	copyDir := &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}
-	files := llb.Copy(app, "/app", "/app", copyDir)
+	var files *llb.FileAction
+	for _, src := range p.appPaths {
+		files = files.Copy(app, src, src, &llb.CopyInfo{CopyDirContentsOnly: p.layout.dir != "", CreateDestPath: true})
+	}
 	if p.runtime != nil {
-		files = files.Copy(p.runtime.unpack(), "/", "/Program Files/dotnet", copyDir)
+		files = files.Copy(p.runtime.unpack(), "/", "/Program Files/dotnet", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true})
 	}
 	return llb.Image(p.base.ref.Name(), platform).File(files, platform)
+}
+
+// Go's typed JSON decoder folds key case. Re-encoding the raw runtime map
+// sorts keys, so aliases could otherwise change which setting takes effect.
+// Only inspect the image and config objects, not case-sensitive label names.
+func validateWindowsConfigKeys(raw []byte, image bool) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errors.New("expected JSON object")
+	}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return errors.New("invalid JSON key")
+		}
+		folded := strings.ToUpper(strings.ToLower(key))
+		if _, exists := seen[folded]; exists {
+			return fmt.Errorf("duplicate Windows configuration key %q", key)
+		}
+		seen[folded] = struct{}{}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+		if image && strings.EqualFold(key, "config") {
+			if err := validateWindowsConfigKeys(value, false); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := dec.Token()
+	return err
 }
 
 // Preserve Docker-specific runtime fields that v1.Config cannot represent
@@ -463,6 +523,9 @@ func (p *windowsPlan) exportConfig() ([]byte, error) {
 }
 
 func (p *windowsPlan) solve(ctx context.Context, c gwclient.Client) (*gwclient.Result, error) {
+	if err := p.checkCopyDestinations(ctx, c); err != nil {
+		return nil, fmt.Errorf("verify Windows copy paths: %w", err)
+	}
 	def, err := p.state().Marshal(ctx)
 	if err != nil {
 		return nil, err
@@ -506,11 +569,11 @@ func (p *windowsPlan) verify(result *windowsImage) error {
 			return fmt.Errorf("missing or incorrect source annotation %s", k)
 		}
 	}
-	got := windowsFiles{}
-	if err := readWindowsLayer(result, n, got, outputLayer); err != nil {
+	got := &windowsFiles{}
+	if err := readWindowsLayer(result, n, got, outputLayer, p.layout); err != nil {
 		return err
 	}
-	if !maps.Equal(got, p.payload) {
+	if !maps.Equal(got.entries, p.payload.entries) {
 		return errors.New("application or runtime files changed during reconstruction")
 	}
 	return nil

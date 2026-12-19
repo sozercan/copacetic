@@ -33,11 +33,6 @@ type windowsRuntime struct {
 // Environment variables are only hints. The entire installed parent prefix is
 // verified independently against MCR before any of its layers are discarded.
 func windowsRuntimeFromConfig(cfg *v1.ConfigFile) (*windowsRuntime, error) {
-	// The Linux Dockerfile frontend stores WORKDIR C:/app without a drive.
-	wd := strings.ReplaceAll(cfg.Config.WorkingDir, "/", `\`)
-	if (!strings.EqualFold(wd, `C:\app`) && !strings.EqualFold(wd, `\app`)) || len(cfg.Config.Volumes) > 0 || len(cfg.Config.OnBuild) > 0 {
-		return nil, errors.New(`experimental Windows reconstruction requires WORKDIR C:\app and no VOLUME or ONBUILD instructions`)
-	}
 	env := map[string]string{}
 	for _, e := range cfg.Config.Env {
 		k, v, ok := strings.Cut(e, "=")
@@ -65,7 +60,7 @@ func windowsRuntimeFromConfig(cfg *v1.ConfigFile) (*windowsRuntime, error) {
 
 // The runtime COPY ends each Microsoft runtime parent. ASP.NET adds its
 // version ENV and a second framework COPY. Refuse unrecognized layouts.
-func (r *windowsRuntime) inspect(parent *windowsImage, files windowsFiles, firstCopy int) error {
+func (r *windowsRuntime) inspect(parent *windowsImage, files *windowsFiles, firstCopy int) error {
 	n := firstCopy + 1
 	if r.aspnet {
 		n += 2
@@ -74,7 +69,7 @@ func (r *windowsRuntime) inspect(parent *windowsImage, files windowsFiles, first
 		return errors.New("unrecognized Microsoft .NET parent layer layout")
 	}
 	for i := firstCopy; i < n; i += 2 {
-		if err := readWindowsLayer(parent, i, files, runtimeLayer); err != nil {
+		if err := readWindowsLayer(parent, i, files, runtimeLayer, windowsAppLayout{}); err != nil {
 			return fmt.Errorf("verify installed .NET payload: %w", err)
 		}
 	}

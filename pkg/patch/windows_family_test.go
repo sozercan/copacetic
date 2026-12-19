@@ -144,10 +144,10 @@ func TestWindowsRuntimeLayouts(t *testing.T) {
 				family, _, err := matchWindowsParent(t.Context(), src, rt, read)
 				require.NoError(t, err)
 				require.Equal(t, tc.flavor == "windowsservercore", strings.Contains(family.dotnetPath, "WindowsPowerShell"))
-				files := windowsFiles{}
+				files := &windowsFiles{}
 				require.NoError(t, rt.inspect(parent, files, family.runtimeCopy))
-				require.Contains(t, files, strings.ToUpper(dotnetDir+"/dotnet.exe"))
-				_, hasWeb := files[strings.ToUpper(dotnetDir+"/web.dll")]
+				require.Contains(t, files.entries, strings.ToUpper(dotnetDir+"/dotnet.exe"))
+				_, hasWeb := files.entries[strings.ToUpper(dotnetDir+"/web.dll")]
 				require.Equal(t, web, hasWeb)
 				require.ErrorContains(t, rt.inspect(src, files, family.runtimeCopy), "unrecognized")
 			}
@@ -157,12 +157,12 @@ func TestWindowsRuntimeLayouts(t *testing.T) {
 
 func TestWindowsRuntimeJunction(t *testing.T) {
 	h := &tar.Header{Name: "Files/Documents and Settings", Linkname: `C:\Users`, Typeflag: tar.TypeSymlink, PAXRecords: map[string]string{"MSWINDOWS.fileattr": "1046"}}
-	files := windowsFiles{}
-	require.NoError(t, files.add(h, nil, runtimeLayer))
-	require.Empty(t, files)
+	files := &windowsFiles{}
+	require.NoError(t, files.add(h, nil, runtimeLayer, windowsAppLayout{}))
+	require.Empty(t, files.entries)
 	for _, kind := range []windowsLayerKind{appLayer, outputLayer} {
-		require.ErrorContains(t, files.add(h, nil, kind), "links")
+		require.ErrorContains(t, files.add(h, nil, kind, windowsAppLayout{}), "links")
 	}
 	h.Linkname = `C:\Windows`
-	require.ErrorContains(t, files.add(h, nil, runtimeLayer), "links")
+	require.ErrorContains(t, files.add(h, nil, runtimeLayer, windowsAppLayout{}), "links")
 }

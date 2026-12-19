@@ -22,8 +22,10 @@ import (
 )
 
 type windowsSample struct {
-	app    string
-	source string
+	app     string
+	source  string
+	release string
+	appFile string
 	// Zero-based COPY layers in the pinned source, used only as a test oracle.
 	payloadLayers []int
 }
@@ -56,18 +58,28 @@ func TestWindowsReconstruction(t *testing.T) {
 
 	for _, sample := range []windowsSample{
 		{
-			app:           "dotnetapp",
+			app: "dotnetapp", release: "ltsc2022", appFile: "Files/app/dotnetapp.exe",
 			source:        "mcr.microsoft.com/dotnet/samples@sha256:2ebd95e625767387aa1daa3360a59f4411ee6d0e77c7c9abc8d1c351a834362a",
 			payloadLayers: []int{5, 7},
 		},
 		{
-			app:           "aspnetapp",
+			app: "aspnetapp", release: "ltsc2022", appFile: "Files/app/aspnetapp.exe",
 			source:        "mcr.microsoft.com/dotnet/samples@sha256:9256187d94f845c0b6b2cd482528b6bcd3bd384bbcb3d6f5b7ea332d6df52234",
 			payloadLayers: []int{5, 7, 10},
 		},
+		{
+			app: "nats", release: "ltsc2022", appFile: "Files/nats-server.exe",
+			source:        "index.docker.io/library/nats@sha256:ad9de8f09f3634777b25adb56728db4ae6804eb3e93cf167d338af2569150272",
+			payloadLayers: []int{2, 3},
+		},
+		{
+			app: "orchard", release: "ltsc2025", appFile: "Files/app/OrchardCore.Cms.Web.dll",
+			source:        "index.docker.io/orchardproject/orchardcore-cms-windows@sha256:b0fce76f9f73811b4e7eb4fa092ed75df883798d5a7f9fa59b048dab9134f79a",
+			payloadLayers: []int{5, 7, 9},
+		},
 	} {
 		t.Run(sample.app, func(t *testing.T) {
-			tag := repo.Tag(fmt.Sprintf("%s-ltsc2022-%d", sample.app, time.Now().UnixNano()))
+			tag := repo.Tag(fmt.Sprintf("%s-%s-%d", sample.app, sample.release, time.Now().UnixNano()))
 			sample.reconstruct(ctx, t, tag)
 		})
 	}
@@ -90,7 +102,7 @@ func (s *windowsSample) reconstruct(ctx context.Context, t *testing.T, tag name.
 		return img, cfg
 	}
 	source, original := read(s.source)
-	base, target := read("mcr.microsoft.com/windows/nanoserver:ltsc2022-amd64")
+	base, target := read("mcr.microsoft.com/windows/nanoserver:" + s.release + "-amd64")
 	image, actual := read(tag.Name())
 	require.NotEqual(t, original.OSVersion, actual.OSVersion)
 	require.Equal(t, target.Platform(), actual.Platform())
@@ -101,7 +113,11 @@ func (s *windowsSample) reconstruct(ctx context.Context, t *testing.T, tag name.
 	require.Equal(t, original.Config.ExposedPorts, actual.Config.ExposedPorts)
 	require.Equal(t, original.Config.Healthcheck, actual.Config.Healthcheck)
 	require.Subset(t, actual.Config.Env, original.Config.Env)
-	require.Contains(t, actual.Config.Env, `DOTNET_ROOT=C:\Program Files\dotnet`)
+	if s.app == "nats" {
+		require.Equal(t, original.Config.Env, actual.Config.Env)
+	} else {
+		require.Contains(t, actual.Config.Env, `DOTNET_ROOT=C:\Program Files\dotnet`)
+	}
 	require.Equal(t, s.source, actual.Config.Labels[types.AnnotationPatchOriginName])
 	before, err := base.Manifest()
 	require.NoError(t, err)
@@ -115,8 +131,12 @@ func (s *windowsSample) reconstruct(ctx context.Context, t *testing.T, tag name.
 	require.Equal(t, target.RootFS.DiffIDs[0], actual.RootFS.DiffIDs[0])
 	want := windowsPayload(t, source, s.payloadLayers, false)
 	got := windowsPayload(t, image, []int{1}, true)
-	require.Contains(t, want, "Files/app/"+s.app+".exe")
-	require.Contains(t, want, "Files/Program Files/dotnet/dotnet.exe")
+	require.Contains(t, want, s.appFile)
+	if s.app == "nats" {
+		require.Contains(t, want, "Files/nats-server.conf")
+	} else {
+		require.Contains(t, want, "Files/Program Files/dotnet/dotnet.exe")
+	}
 	require.Equal(t, want, got)
 	t.Logf("verified %d application and runtime files on %s", len(got), actual.OSVersion)
 }
@@ -136,7 +156,7 @@ func windowsPayload(t *testing.T, img v1.Image, indices []int, reconstructed boo
 		require.NoError(t, err)
 		defer r.Close()
 		// Bound the decompressed stream, including headers and padding.
-		limit := &io.LimitedReader{R: r, N: 256 << 20}
+		limit := &io.LimitedReader{R: r, N: (512 << 20) + 1}
 		diff := digest.Canonical.Digester()
 		stream := io.TeeReader(limit, diff.Hash())
 		readWindowsFiles(t, tar.NewReader(stream), files, reconstructed)
@@ -167,7 +187,8 @@ func readWindowsFiles(t *testing.T, tr *tar.Reader, files map[string]digest.Dige
 				continue
 			}
 		}
-		require.True(t, strings.HasPrefix(h.Name, "Files/app/") || strings.HasPrefix(h.Name, "Files/Program Files/dotnet/"), "unexpected path %q", h.Name)
+		allowed := h.Name == "Files/nats-server.exe" || h.Name == "Files/nats-server.conf" || strings.HasPrefix(h.Name, "Files/app/") || strings.HasPrefix(h.Name, "Files/Program Files/dotnet/")
+		require.True(t, allowed, "unexpected path %q", h.Name)
 		if h.Typeflag == tar.TypeDir {
 			continue
 		}
