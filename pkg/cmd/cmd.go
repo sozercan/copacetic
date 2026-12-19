@@ -260,7 +260,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			"If platform flag is used, only specified platforms are patched and the rest are preserved. If not specified, all platforms present in the image are patched.")
 	flags.StringVarP(&ua.loader, "loader", "l", "", "Loader to use for loading images. Options: 'docker', 'podman', or empty for auto-detection based on buildkit address")
 	flags.StringVar(&ua.eolAPIBaseURL, "eol-api-url", "", "EOL API base URL, defaults to 'https://endoflife.date/api/v1/products'")
-	flags.BoolVar(&ua.lifecycle, "lifecycle", false, "Check input package support in addition to the OS (opt-in)")
+	flags.BoolVar(&ua.lifecycle, "lifecycle", false, "Check input runtime and package support in addition to the OS (opt-in)")
 	flags.StringVar(&ua.lifecycleOutput, "lifecycle-output", "", "Enable lifecycle checks and write input inventory as JSON separately from VEX")
 	flags.BoolVar(&ua.exitOnEOL, "exit-on-eol", false, "Stop before patching if any selected platform has a confirmed EOL operating system, including with a report")
 	flags.StringVar(&ua.progress, "progress", "auto", "Set the buildkit display mode (auto, plain, tty, quiet or rawjson). Set to quiet to discard all output.")

@@ -283,7 +283,7 @@ Copa checks the supplied image, not a previous base image or a Chisel release ov
 
 `--eol-api-url` sets the products endpoint (default: `https://endoflife.date/api/v1/products`). A custom mirror is never retried against the public service. Only a 404 on a legacy release path permits trying its canonical alias on the same mirror.
 
-For advisory package inventory, explicitly opt in with `--lifecycle` or `--lifecycle-output`. See [software lifecycle checks](./lifecycle.md).
+For advisory runtime and package inventory, explicitly opt in with `--lifecycle` or `--lifecycle-output`. See [software lifecycle checks](./lifecycle.md).
 
 ### Retry Behavior
 

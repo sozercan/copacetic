@@ -6,6 +6,7 @@ import (
 
 	"github.com/project-copacetic/copacetic/pkg/cmd"
 	"github.com/project-copacetic/copacetic/pkg/generate"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle/discovery"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -49,6 +50,12 @@ func initConfig() {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == discovery.WorkerArg {
+		if err := discovery.Worker(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	cobra.OnInitialize(initConfig)
 	rootCmd := newRootCmd()
 

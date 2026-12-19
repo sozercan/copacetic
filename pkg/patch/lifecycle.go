@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/containerd/platforms"
-	"github.com/moby/buildkit/client/llb"
 	gw "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/lifecycle"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle/discovery"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -33,6 +33,7 @@ type lifecycleTarget struct {
 	unavailable  error
 	configDigest digest.Digest
 	config       *buildkit.Config
+	ref          gw.Reference
 	nativeChisel bool
 }
 
@@ -129,7 +130,7 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 				t.result.Gap(err)
 				t.reportOnly(fallback, opts)
 				if opts.Lifecycle != nil {
-					t.assessInventory(fallback)
+					t.result.Assess(fallback, t.run, t.withReportInventory(nil))
 				}
 			}
 		})
@@ -180,6 +181,10 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 	if err != nil {
 		return err
 	}
+	var workers discovery.Workers
+	if opts.Lifecycle != nil {
+		workers = discovery.AttachWorkers(&solve)
+	}
 	_, err = bk.Build(ctx, solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
 		if startup != nil && !startup.Stop() {
 			return nil, context.DeadlineExceeded
@@ -196,7 +201,7 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 			defer cancel()
 			t.resolveOS(checks, c, opts)
 			if opts.Lifecycle != nil {
-				t.assessInventory(checks)
+				t.scan(checks, c, workers)
 			}
 		})
 		return gw.NewResult(), nil
@@ -204,12 +209,18 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 	return err
 }
 
-func (t *lifecycleTarget) assessInventory(ctx context.Context) {
-	t.result.Gaps = append(t.result.Gaps, "Scanner inventory cannot establish filesystem coverage or file ownership.")
-	if t.updates == nil || len(t.updates.Packages) == 0 {
-		t.result.Gaps = append(t.result.Gaps, "No scanner package inventory available.")
+func (t *lifecycleTarget) scan(ctx context.Context, c gw.Client, workers discovery.Workers) {
+	if t.config == nil || t.nativeChisel {
+		t.result.Assess(ctx, t.run, t.withReportInventory(nil))
+		return
 	}
-	t.result.Assess(ctx, t.run, t.withReportInventory(nil))
+	inv, err := discovery.Scan(ctx, c, &t.config.ImageState, &t.platform.Platform, workers, t.ref)
+	t.result.Gap(err)
+	if err == nil {
+		t.result.Inspection = lifecycle.Complete
+	}
+	t.result.Gaps = append(t.result.Gaps, inv.Gaps...)
+	t.result.Assess(ctx, t.run, t.withReportInventory(inv.Components))
 }
 
 func (t *lifecycleTarget) canVerifyReport() bool {
@@ -311,10 +322,7 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 	}
 	t.config, t.configDigest = cfg, digest.FromBytes(cfg.ConfigData)
 	if t.needsInput() {
-		// This pull is necessary for the patch itself. Do not charge it to the OS check.
-		if def, err := cfg.ImageState.Marshal(ctx, llb.Platform(*p)); err == nil {
-			_, _ = c.Solve(ctx, gw.SolveRequest{Definition: def.ToPB(), Evaluate: true})
-		}
+		t.ref, _ = discovery.Resolve(ctx, c, &cfg.ImageState, p)
 	}
 }
 
