@@ -35,9 +35,9 @@ const (
 	dotnetDir         = "Files/Program Files/dotnet"
 )
 
-func verifyWindowsParent(src, parent *windowsImage) error {
+func verifyWindowsParent(src, parent *windowsImage, family windowsFamily) error {
 	prefix := parent.manifest.Layers
-	if parent.revision != src.revision || len(prefix) >= len(src.manifest.Layers) {
+	if parent.version != src.version || len(prefix) >= len(src.manifest.Layers) {
 		return fmt.Errorf("image does not extend Microsoft parent %s at the same OS revision", parent.ref)
 	}
 	for i, layer := range prefix {
@@ -49,7 +49,13 @@ func verifyWindowsParent(src, parent *windowsImage) error {
 		}
 		// Some builders recompress Windows layers. Do not trust the input
 		// config's claimed DiffID without hashing the actual uncompressed tar.
-		if err := checkWindowsLayer(src, i, nil); err != nil {
+		limit := int64(1 << 30)
+		// The two Server Core OS layers can each expand to several GiB.
+		// Keep the smaller caps for Nano Server, runtimes and app files.
+		if family.dotnetFlavor == "windowsservercore" && i < family.osLayers {
+			limit = 8 << 30
+		}
+		if err := checkWindowsLayer(src, i, limit, nil); err != nil {
 			return fmt.Errorf("verify recompressed parent layer %d: %w", i, err)
 		}
 	}
@@ -71,7 +77,7 @@ func inspectWindowsApp(src *windowsImage, start int) (windowsFiles, error) {
 	return nil, errors.New(`no application files found under C:\app`)
 }
 
-func checkWindowsLayer(img *windowsImage, i int, inspect func(*tar.Reader) error) error {
+func checkWindowsLayer(img *windowsImage, i int, maxBytes int64, inspect func(*tar.Reader) error) error {
 	layer, err := img.image.LayerByDigest(img.manifest.Layers[i].Digest)
 	if err != nil {
 		return err
@@ -81,12 +87,7 @@ func checkWindowsLayer(img *windowsImage, i int, inspect func(*tar.Reader) error
 		return err
 	}
 	defer r.Close()
-	// The compressed size does not bound a layer's expanded size. A full
-	// Nano Server base is larger than the payload layers allowed above it.
-	limit := &io.LimitedReader{R: r, N: maxWindowsLayer}
-	if inspect == nil {
-		limit.N = 1 << 30
-	}
+	limit := &io.LimitedReader{R: r, N: maxBytes}
 	diff := digest.Canonical.Digester()
 	stream := io.TeeReader(limit, diff.Hash())
 	if inspect != nil {
@@ -108,7 +109,7 @@ func checkWindowsLayer(img *windowsImage, i int, inspect func(*tar.Reader) error
 }
 
 func readWindowsLayer(img *windowsImage, i int, files windowsFiles, kind windowsLayerKind) error {
-	return checkWindowsLayer(img, i, func(tr *tar.Reader) error {
+	return checkWindowsLayer(img, i, maxWindowsLayer, func(tr *tar.Reader) error {
 		for {
 			h, err := tr.Next()
 			if err == io.EOF {
@@ -125,6 +126,18 @@ func readWindowsLayer(img *windowsImage, i int, files windowsFiles, kind windows
 }
 
 func (files windowsFiles) add(h *tar.Header, r io.Reader, kind windowsLayerKind) error {
+	// A sparse file can expand beyond the enclosing tar stream limit.
+	for key := range h.PAXRecords {
+		if strings.HasPrefix(key, "GNU.sparse.") {
+			return errors.New("sparse Windows files are not supported")
+		}
+	}
+	// Microsoft's Server Core runtime COPY layers repeat this OS junction.
+	// It is not part of the runtime ZIP. Never allow it in app or output layers.
+	if kind == runtimeLayer && h.Typeflag == tar.TypeSymlink && h.Name == "Files/Documents and Settings" &&
+		h.Linkname == `C:\Users` && h.Size == 0 && h.PAXRecords["MSWINDOWS.fileattr"] == "1046" {
+		return nil
+	}
 	dir := h.Typeflag == tar.TypeDir
 	if (!dir && h.Typeflag != tar.TypeReg) || h.Linkname != "" {
 		return errors.New("links and special files are not supported")
@@ -152,7 +165,7 @@ func (files windowsFiles) add(h *tar.Header, r io.Reader, kind windowsLayerKind)
 	if kind == appLayer || kind == outputLayer {
 		// The Linux Windows differ generates default ACLs. Refuse custom
 		// permissions, reparse points and alternate data streams rather than
-		// silently stripping them. These are the default Nano Server COPY ACLs.
+		// silently stripping them. These are the default Windows COPY ACLs.
 		acl := digest.FromString(h.PAXRecords["MSWINDOWS.rawsd"]).Encoded()
 		attr := h.PAXRecords["MSWINDOWS.fileattr"]
 		if dir {

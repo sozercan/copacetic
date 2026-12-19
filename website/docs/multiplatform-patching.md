@@ -33,7 +33,9 @@ When Copa discovers multiple platforms and you don't specify a report or `--plat
 
 ## Windows reconstruction (experimental)
 
-Windows containers [receive OS updates through new base images](https://learn.microsoft.com/virtualization/windowscontainers/deploy-containers/update-containers). From a Linux BuildKit worker, Copa can reconstruct a **single** `windows/amd64` Nano Server LTSC 2022 application on a newer `10.0.20348.x` revision without its Dockerfile or a Windows `RUN` step.
+Windows containers [receive OS updates through new base images](https://learn.microsoft.com/virtualization/windowscontainers/deploy-containers/update-containers). From a Linux BuildKit worker, Copa can reconstruct a **single** `windows/amd64` application on Nano Server or Server Core without its Dockerfile or a Windows `RUN` step.
+
+Both image families support LTSC 2022 (`10.0.20348.x`) and LTSC 2025 (`10.0.26100.x`). Copa identifies the family by matching the installed parent layers against Microsoft's published images. It keeps the same family and LTSC release and updates only the revision. For example, an application on Server Core LTSC 2022 stays on Server Core LTSC 2022.
 
 ```bash
 COPA_EXPERIMENTAL=1 copa patch \
@@ -43,9 +45,11 @@ COPA_EXPERIMENTAL=1 copa patch \
 
 With `COPA_EXPERIMENTAL=1`, `copa patch` detects Windows from the registry image configuration. No `--platform` or Windows-specific flag is required. Replace the destination with a repository you can read and push to. Use `--addr` to select a Linux BuildKit worker if needed. Both Copa and the worker need registry access. For an index, pass the specific Windows child manifest by digest, not the index tag. This mode writes a separate image and refuses to replace a destination index.
 
-- **Eligible applications:** use `WORKDIR C:\app` and copy the application only under that directory, on top of an identifiable Microsoft Nano Server, .NET runtime or ASP.NET Core 10.0.x Nano Server parent. Copa compares the actual layers with the historical Microsoft image. If the parent is no longer available or no longer matches, reconstruction stops. The experimental inspector accepts up to 65,536 payload paths, at most 260 bytes per tar path, and less than 256 MiB per uncompressed application or output layer.
-- **OS only:** Copa selects `mcr.microsoft.com/windows/nanoserver:ltsc2022-amd64` and pins it by digest. If the revision is already current, no image is pushed. For .NET, a Linux amd64 tool checks the official win-x64 runtime ZIP against Microsoft's SHA-512 release metadata before extraction. Copa keeps the installed runtime version and sets `PATH` and `DOTNET_ROOT` in the image environment instead of replaying registry changes.
-- **Unsupported:** Server Core, IIS, custom registry or system-file changes, non-default application ACLs, links, overlapping files, deletions, volumes, and custom .NET paths. This mode requires `--push` and does not accept a scanner report, VEX output, source policy, local loader, OCI layout, or bulk configuration.
+- **Eligible applications:** use `WORKDIR C:\app` and copy the application only under that directory, on top of a Microsoft Nano Server or Server Core base, either directly or through a .NET runtime or ASP.NET Core 10.0.x parent. Copa compares the actual layers with the historical Microsoft image. If the parent is no longer available or no longer matches, reconstruction stops. The experimental inspector accepts up to 65,536 payload paths, at most 260 bytes per tar path, and less than 256 MiB per uncompressed application or output layer.
+- **OS only:** Copa pins the matching `mcr.microsoft.com/windows/nanoserver` or `mcr.microsoft.com/windows/servercore` image by digest and verifies every base layer. If the revision is already current, no image is pushed. For .NET, a Linux amd64 tool checks the official win-x64 runtime ZIP against Microsoft's SHA-512 release metadata before extraction. Copa keeps the installed runtime version and sets `PATH` and `DOTNET_ROOT` in the image environment instead of replaying registry changes.
+- **Unsupported:** LTSC 2019, full Windows and Windows Server images, IIS or other feature installations, custom registry or system-file changes, non-default application ACLs, links, overlapping files, deletions, volumes, and custom .NET paths. This mode requires `--push` and does not accept a scanner report, VEX output, source policy, local loader, OCI layout, or bulk configuration.
+
+Server Core images are several gigabytes. On a cold worker, allow room for both the source and replacement layers and consider `--timeout 20m`.
 
 Copa uploads by digest, then checks the base, application settings, and file contents before assigning the destination tag. A failed check can leave an untagged manifest in the destination repository. **Test startup, permissions, and application health on Windows and rescan before deployment.** Image reconstruction does not verify runtime compatibility or certify that specific CVEs were fixed.
 

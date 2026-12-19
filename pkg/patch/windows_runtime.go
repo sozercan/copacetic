@@ -32,50 +32,48 @@ type windowsRuntime struct {
 
 // Environment variables are only hints. The entire installed parent prefix is
 // verified independently against MCR before any of its layers are discarded.
-func windowsParent(cfg *v1.ConfigFile) (string, *windowsRuntime, error) {
+func windowsRuntimeFromConfig(cfg *v1.ConfigFile) (*windowsRuntime, error) {
 	// The Linux Dockerfile frontend stores WORKDIR C:/app without a drive.
 	wd := strings.ReplaceAll(cfg.Config.WorkingDir, "/", `\`)
 	if (!strings.EqualFold(wd, `C:\app`) && !strings.EqualFold(wd, `\app`)) || len(cfg.Config.Volumes) > 0 || len(cfg.Config.OnBuild) > 0 {
-		return "", nil, errors.New(`experimental Windows reconstruction requires WORKDIR C:\app and no VOLUME or ONBUILD instructions`)
+		return nil, errors.New(`experimental Windows reconstruction requires WORKDIR C:\app and no VOLUME or ONBUILD instructions`)
 	}
 	env := map[string]string{}
 	for _, e := range cfg.Config.Env {
 		k, v, ok := strings.Cut(e, "=")
 		k = strings.ToUpper(k)
 		if _, duplicate := env[k]; !ok || k == "" || duplicate {
-			return "", nil, errors.New("invalid or duplicate Windows environment variable")
+			return nil, errors.New("invalid or duplicate Windows environment variable")
 		}
 		env[k] = v
 	}
 	version, dotnet := env["DOTNET_VERSION"]
 	aspVersion, aspnet := env["ASPNET_VERSION"]
 	if !dotnet && !aspnet {
-		return nanoRepository + ":" + cfg.OSVersion + "-amd64", nil, nil
+		return nil, nil
 	}
 	if !dotnet10Version.MatchString(version) || (aspnet && aspVersion != version) {
-		return "", nil, errors.New("expected matching stable .NET 10.0.x runtime versions")
+		return nil, errors.New("expected matching stable .NET 10.0.x runtime versions")
 	}
 	for _, key := range []string{"PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64"} {
 		if _, ok := env[key]; ok {
-			return "", nil, fmt.Errorf("cannot reconstruct a .NET image with a custom %s", key)
+			return nil, fmt.Errorf("cannot reconstruct a .NET image with a custom %s", key)
 		}
 	}
-	family := "runtime"
-	if aspnet {
-		family = "aspnet"
-	}
-	return "mcr.microsoft.com/dotnet/" + family + ":" + version + "-nanoserver-ltsc2022", &windowsRuntime{version: version, aspnet: aspnet}, nil
+	return &windowsRuntime{version: version, aspnet: aspnet}, nil
 }
 
-// In the Microsoft Nano Server .NET 10 images, the runtime COPY ends the
-// runtime parent. ASP.NET adds its version ENV and a second framework COPY.
-// Reject other layouts; the result must match every file in both COPYs.
-func (r *windowsRuntime) inspect(parent *windowsImage, files windowsFiles) error {
-	n := len(parent.manifest.Layers)
-	if !r.aspnet && n != 6 || r.aspnet && n != 8 {
+// The runtime COPY ends each Microsoft runtime parent. ASP.NET adds its
+// version ENV and a second framework COPY. Refuse unrecognized layouts.
+func (r *windowsRuntime) inspect(parent *windowsImage, files windowsFiles, firstCopy int) error {
+	n := firstCopy + 1
+	if r.aspnet {
+		n += 2
+	}
+	if len(parent.manifest.Layers) != n {
 		return errors.New("unrecognized Microsoft .NET parent layer layout")
 	}
-	for i := 5; i < n; i += 2 {
+	for i := firstCopy; i < n; i += 2 {
 		if err := readWindowsLayer(parent, i, files, runtimeLayer); err != nil {
 			return fmt.Errorf("verify installed .NET payload: %w", err)
 		}

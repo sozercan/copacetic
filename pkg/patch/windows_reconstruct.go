@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,8 +36,6 @@ import (
 )
 
 const (
-	nanoRepository  = "mcr.microsoft.com/windows/nanoserver"
-	nanoTarget      = nanoRepository + ":ltsc2022-amd64"
 	windowsOS       = "windows"
 	windowsArch     = "amd64"
 	windowsPlatform = windowsOS + "/" + windowsArch
@@ -86,16 +85,29 @@ type windowsImage struct {
 	image    v1.Image
 	manifest *v1.Manifest
 	config   *v1.ConfigFile
-	revision int
+	version  windowsVersion
 }
 
-func windowsRevision(cfg *v1.ConfigFile) (int, error) {
-	const prefix = "10.0.20348."
-	rev, err := strconv.ParseUint(strings.TrimPrefix(cfg.OSVersion, prefix), 10, 32)
-	if err != nil || cfg.OSVersion != prefix+strconv.FormatUint(rev, 10) || cfg.Architecture != windowsArch || cfg.OS != windowsOS || cfg.Variant != "" || len(cfg.OSFeatures) != 0 {
-		return 0, fmt.Errorf("expected windows/amd64 Nano Server LTSC 2022 (10.0.20348.x), got %s/%s %q features %v", cfg.OS, cfg.Architecture, cfg.OSVersion, cfg.OSFeatures)
+type windowsVersion struct {
+	ltsc     string
+	revision uint32
+}
+
+func parseWindowsVersion(cfg *v1.ConfigFile) (windowsVersion, error) {
+	build, revision, _ := strings.Cut(strings.TrimPrefix(cfg.OSVersion, "10.0."), ".")
+	var ltsc string
+	switch build {
+	case "20348":
+		ltsc = "ltsc2022"
+	case "26100":
+		ltsc = "ltsc2025"
 	}
-	return int(rev), nil
+	rev, err := strconv.ParseUint(revision, 10, 32)
+	if ltsc == "" || err != nil || cfg.OSVersion != "10.0."+build+"."+strconv.FormatUint(rev, 10) ||
+		cfg.Architecture != windowsArch || cfg.OS != windowsOS || cfg.Variant != "" || (len(cfg.OSFeatures) != 0 && !slices.Equal(cfg.OSFeatures, []string{"win32k"})) {
+		return windowsVersion{}, fmt.Errorf("expected windows/amd64 LTSC 2022 or 2025, got %s/%s %q features %v", cfg.OS, cfg.Architecture, cfg.OSVersion, cfg.OSFeatures)
+	}
+	return windowsVersion{ltsc: ltsc, revision: uint32(rev)}, nil
 }
 
 func readWindowsImage(ctx context.Context, locator string) (*windowsImage, error) {
@@ -141,11 +153,11 @@ func windowsImageFromManifest(ref name.Reference, img v1.Image) (*windowsImage, 
 	if cfg.RootFS.Type != "layers" || len(cfg.RootFS.DiffIDs) != len(m.Layers) {
 		return nil, fmt.Errorf("inconsistent rootfs for %s", ref)
 	}
-	revision, err := windowsRevision(cfg)
+	version, err := parseWindowsVersion(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &windowsImage{ref: ref.Context().Digest(dgst.String()), image: img, manifest: m, config: cfg, revision: revision}, nil
+	return &windowsImage{ref: ref.Context().Digest(dgst.String()), image: img, manifest: m, config: cfg, version: version}, nil
 }
 
 func reconstructWindows(ctx context.Context, opts *types.Options, img v1.Image) error {
@@ -173,12 +185,7 @@ func reconstructWindows(ctx context.Context, opts *types.Options, img v1.Image) 
 	if _, patched := src.manifest.Annotations[copaPatchedAnnotation]; patched {
 		return errors.New("reconstruct from the original Windows image, not a previous Copa output")
 	}
-	base, err := readWindowsImage(ctx, nanoTarget)
-	if err != nil {
-		return err
-	}
-	log.Infof("Inspecting %s for Nano Server reconstruction: %s -> %s", src.ref, src.config.OSVersion, base.config.OSVersion)
-	plan, err := planWindows(ctx, src, base)
+	plan, err := planWindows(ctx, src)
 	if err != nil {
 		return err
 	}
@@ -261,37 +268,126 @@ type windowsPlan struct {
 	origin  map[string]string
 }
 
-func planWindows(ctx context.Context, src, base *windowsImage) (*windowsPlan, error) {
-	parentRef, runtime, err := windowsParent(src.config)
+// Nano Server and Server Core have the same build and revision numbers.
+// Identify the family from the entire historical parent, never from a label,
+// Windows feature flag or the number of layers in the application image.
+type windowsFamily struct {
+	repository   string
+	dotnetFlavor string
+	osLayers     int
+	runtimeCopy  int
+	dotnetPath   string
+}
+
+var windowsFamilies = [...]windowsFamily{
+	{
+		repository:   "mcr.microsoft.com/windows/nanoserver",
+		dotnetFlavor: "nanoserver",
+		osLayers:     1,
+		runtimeCopy:  5,
+		dotnetPath:   `C:\Windows\system32;C:\Windows;C:\Program Files\dotnet`,
+	},
+	{
+		repository:   "mcr.microsoft.com/windows/servercore",
+		dotnetFlavor: "windowsservercore",
+		osLayers:     2,
+		runtimeCopy:  4,
+		dotnetPath:   `C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files\dotnet`,
+	},
+}
+
+func (f windowsFamily) target(ltsc string) string { return f.repository + ":" + ltsc + "-amd64" }
+
+func (f windowsFamily) parentRef(src *windowsImage, runtime *windowsRuntime) string {
+	if runtime == nil {
+		return f.repository + ":" + src.config.OSVersion + "-amd64"
+	}
+	product := "runtime"
+	if runtime.aspnet {
+		product = "aspnet"
+	}
+	return "mcr.microsoft.com/dotnet/" + product + ":" + runtime.version + "-" + f.dotnetFlavor + "-" + src.version.ltsc
+}
+
+func planWindows(ctx context.Context, src *windowsImage) (*windowsPlan, error) {
+	runtime, err := windowsRuntimeFromConfig(src.config)
 	if err != nil {
 		return nil, err
 	}
-	parent, err := readWindowsImage(ctx, parentRef)
+	family, parent, err := matchWindowsParent(ctx, src, runtime, readWindowsImage)
 	if err != nil {
-		return nil, fmt.Errorf("resolve installed Microsoft parent: %w", err)
+		return nil, err
 	}
-	return prepareWindows(ctx, src, base, parent, runtime)
+	base, err := readWindowsImage(ctx, family.target(src.version.ltsc))
+	if err != nil {
+		return nil, err
+	}
+	log.Infof("Inspecting %s for %s reconstruction: %s -> %s", src.ref, family.repository, src.config.OSVersion, base.config.OSVersion)
+	return prepareWindows(ctx, src, base, parent, family, runtime)
 }
 
-func prepareWindows(ctx context.Context, src, base, parent *windowsImage, runtime *windowsRuntime) (*windowsPlan, error) {
-	if len(base.manifest.Layers) != 1 || base.revision < src.revision {
-		return nil, fmt.Errorf("cannot service %s using Nano Server %s", src.config.OSVersion, base.config.OSVersion)
+func matchWindowsParent(
+	ctx context.Context, src *windowsImage, runtime *windowsRuntime, read func(context.Context, string) (*windowsImage, error),
+) (windowsFamily, *windowsImage, error) {
+	var family windowsFamily
+	var parent *windowsImage
+	var lookupErr error
+	for _, candidate := range windowsFamilies {
+		ref := candidate.parentRef(src, runtime)
+		img, err := read(ctx, ref)
+		if err != nil {
+			if ctx.Err() != nil {
+				return windowsFamily{}, nil, ctx.Err()
+			}
+			// Access to the other family is not required. If we find no
+			// match, report lookup failures rather than claiming a mismatch.
+			var registryErr *transport.Error
+			if !errors.As(err, &registryErr) || registryErr.StatusCode != http.StatusNotFound {
+				lookupErr = errors.Join(lookupErr, fmt.Errorf("resolve installed Microsoft parent %s: %w", ref, err))
+			}
+			continue
+		}
+		n := len(img.config.RootFS.DiffIDs)
+		if src.version != img.version || n >= len(src.config.RootFS.DiffIDs) || !slices.Equal(img.config.RootFS.DiffIDs, src.config.RootFS.DiffIDs[:n]) {
+			continue
+		}
+		if parent != nil {
+			return windowsFamily{}, nil, errors.New("ambiguous Microsoft Windows parent layers")
+		}
+		family, parent = candidate, img
 	}
-	if err := verifyWindowsParent(src, parent); err != nil {
+	if parent == nil {
+		if lookupErr != nil {
+			return windowsFamily{}, nil, lookupErr
+		}
+		return windowsFamily{}, nil, fmt.Errorf("no matching Nano Server or Server Core parent for %s at %s", src.ref, src.config.OSVersion)
+	}
+	return family, parent, nil
+}
+
+func prepareWindows(ctx context.Context, src, base, parent *windowsImage, family windowsFamily, runtime *windowsRuntime) (*windowsPlan, error) {
+	if base.version.ltsc != src.version.ltsc || base.version.revision < src.version.revision || len(base.manifest.Layers) != family.osLayers ||
+		(runtime == nil && len(parent.manifest.Layers) != family.osLayers) {
+		return nil, fmt.Errorf("cannot service %s using %s %s", src.config.OSVersion, family.repository, base.config.OSVersion)
+	}
+	if family.dotnetFlavor == "nanoserver" && (len(src.config.OSFeatures) != 0 || len(parent.config.OSFeatures) != 0 || len(base.config.OSFeatures) != 0) {
+		return nil, errors.New("unexpected win32k feature on Nano Server")
+	}
+	if err := verifyWindowsParent(src, parent, family); err != nil {
 		return nil, err
 	}
 	payload, err := inspectWindowsApp(src, len(parent.manifest.Layers))
 	if err != nil {
 		return nil, err
 	}
-	if base.revision == src.revision {
+	if base.version == src.version {
 		return nil, types.ErrNoUpdatesFound
 	}
 	if runtime != nil {
-		if err := runtime.resolve(ctx); err != nil {
+		if err := runtime.inspect(parent, payload, family.runtimeCopy); err != nil {
 			return nil, err
 		}
-		if err := runtime.inspect(parent, payload); err != nil {
+		if err := runtime.resolve(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -299,9 +395,12 @@ func prepareWindows(ctx context.Context, src, base, parent *windowsImage, runtim
 	if len(origin) == 0 {
 		return nil, errors.New("invalid source for Windows reconstruction")
 	}
-	origin[specs.AnnotationBaseImageName] = nanoTarget
+	origin[specs.AnnotationBaseImageName] = family.target(src.version.ltsc)
 	origin[specs.AnnotationBaseImageDigest] = base.ref.DigestStr()
 	cfg := base.config.DeepCopy()
+	if len(src.config.OSFeatures) > 0 {
+		cfg.OSFeatures = slices.Clone(src.config.OSFeatures)
+	}
 	cfg.Created = v1.Time{Time: time.Now().UTC()}
 	cfg.Config = *src.config.Config.DeepCopy()
 	cfg.Config.Image = ""
@@ -312,7 +411,7 @@ func prepareWindows(ctx context.Context, src, base, parent *windowsImage, runtim
 	delete(cfg.Config.Labels, "BaseImage")
 	maps.Copy(cfg.Config.Labels, origin)
 	if runtime != nil {
-		cfg.Config.Env = append(cfg.Config.Env, `DOTNET_ROOT=C:\Program Files\dotnet`, `PATH=C:\Windows\system32;C:\Windows;C:\Program Files\dotnet`)
+		cfg.Config.Env = append(cfg.Config.Env, `DOTNET_ROOT=C:\Program Files\dotnet`, "PATH="+family.dotnetPath)
 	}
 	return &windowsPlan{base: base, source: src, config: cfg, runtime: runtime, origin: origin, payload: payload}, nil
 }
@@ -382,9 +481,14 @@ func (p *windowsPlan) solve(ctx context.Context, c gwclient.Client) (*gwclient.R
 }
 
 func (p *windowsPlan) verify(result *windowsImage) error {
-	if result.revision != p.base.revision || len(result.manifest.Layers) != 2 ||
-		result.manifest.Layers[0].Digest != p.base.manifest.Layers[0].Digest || result.config.RootFS.DiffIDs[0] != p.base.config.RootFS.DiffIDs[0] {
-		return errors.New("unexpected Nano Server base, layer count or application configuration")
+	n := len(p.base.manifest.Layers)
+	if result.version != p.base.version || !slices.Equal(result.config.OSFeatures, p.config.OSFeatures) || len(result.manifest.Layers) != n+1 {
+		return errors.New("unexpected Windows platform or layer count")
+	}
+	for i, layer := range p.base.manifest.Layers {
+		if result.manifest.Layers[i].Digest != layer.Digest || result.config.RootFS.DiffIDs[i] != p.base.config.RootFS.DiffIDs[i] {
+			return fmt.Errorf("unexpected Windows base layer %d", i)
+		}
 	}
 	expected, err := p.exportConfig()
 	if err != nil {
@@ -403,7 +507,7 @@ func (p *windowsPlan) verify(result *windowsImage) error {
 		}
 	}
 	got := windowsFiles{}
-	if err := readWindowsLayer(result, 1, got, outputLayer); err != nil {
+	if err := readWindowsLayer(result, n, got, outputLayer); err != nil {
 		return err
 	}
 	if !maps.Equal(got, p.payload) {

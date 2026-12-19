@@ -3,10 +3,12 @@ package patch
 import (
 	"archive/tar"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -89,45 +91,53 @@ func TestWindowsDestination(t *testing.T) {
 
 func TestWindowsRevision(t *testing.T) {
 	cfg := &v1.ConfigFile{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.999"}
-	rev, err := windowsRevision(cfg)
+	rev, err := parseWindowsVersion(cfg)
 	require.NoError(t, err)
-	require.Equal(t, 999, rev)
+	require.Equal(t, windowsVersion{ltsc: "ltsc2022", revision: 999}, rev)
+	cfg.OSVersion = "10.0.26100.33438"
+	rev, err = parseWindowsVersion(cfg)
+	require.NoError(t, err)
+	require.Equal(t, windowsVersion{ltsc: "ltsc2025", revision: 33438}, rev)
 	for _, v := range []string{"10.0.20348", "10.0.17763.1234", "10.0.20348.-1", "10.0.20348.01", "10.0.20348.1/2", "10.0.20348.10000000000"} {
 		cfg.OSVersion = v
-		_, err = windowsRevision(cfg)
+		_, err = parseWindowsVersion(cfg)
 		require.Error(t, err)
 	}
 	cfg.OSVersion = "10.0.20348.1000"
 	cfg.OSFeatures = []string{"win32k"}
-	_, err = windowsRevision(cfg)
+	_, err = parseWindowsVersion(cfg)
+	require.NoError(t, err)
+	cfg.OSFeatures = []string{"win32k", "other"}
+	_, err = parseWindowsVersion(cfg)
 	require.Error(t, err)
 	cfg.OSFeatures = nil
 	cfg.Architecture = "arm64"
-	_, err = windowsRevision(cfg)
+	_, err = parseWindowsVersion(cfg)
 	require.Error(t, err)
 	cfg.Architecture = "amd64"
 	cfg.OS = "linux"
-	_, err = windowsRevision(cfg)
+	_, err = parseWindowsVersion(cfg)
 	require.Error(t, err)
 }
 
 func TestWindowsParent(t *testing.T) {
 	cfg := &v1.ConfigFile{OSVersion: "10.0.20348.1234", Config: v1.Config{WorkingDir: `C:\app`}}
-	ref, rt, err := windowsParent(cfg)
+	rt, err := windowsRuntimeFromConfig(cfg)
 	require.NoError(t, err)
 	require.Nil(t, rt)
-	require.Equal(t, nanoRepository+":10.0.20348.1234-amd64", ref)
+	src := &windowsImage{config: cfg, version: windowsVersion{ltsc: "ltsc2022", revision: 1234}}
+	require.Equal(t, "mcr.microsoft.com/windows/nanoserver:10.0.20348.1234-amd64", windowsFamilies[0].parentRef(src, rt))
 	cfg.Config.WorkingDir = `\app`
 	cfg.Config.Env = []string{"DOTNET_VERSION=10.0.12"}
-	ref, rt, err = windowsParent(cfg)
+	rt, err = windowsRuntimeFromConfig(cfg)
 	require.NoError(t, err)
 	require.False(t, rt.aspnet)
-	require.Contains(t, ref, "/runtime:10.0.12-")
+	require.Equal(t, "mcr.microsoft.com/dotnet/runtime:10.0.12-nanoserver-ltsc2022", windowsFamilies[0].parentRef(src, rt))
 	cfg.Config.Env = append(cfg.Config.Env, "ASPNET_VERSION=10.0.12")
-	ref, rt, err = windowsParent(cfg)
+	rt, err = windowsRuntimeFromConfig(cfg)
 	require.NoError(t, err)
 	require.True(t, rt.aspnet)
-	require.Contains(t, ref, "/aspnet:10.0.12-")
+	require.Equal(t, "mcr.microsoft.com/dotnet/aspnet:10.0.12-windowsservercore-ltsc2022", windowsFamilies[1].parentRef(src, rt))
 	for _, env := range [][]string{
 		{"DOTNET_VERSION=10.0.12", "ASPNET_VERSION=10.0.11"},
 		{"ASPNET_VERSION=10.0.1"},
@@ -137,11 +147,11 @@ func TestWindowsParent(t *testing.T) {
 		{"DOTNET_VERSION=10.0.12/x"},
 	} {
 		cfg.Config.Env = env
-		_, _, err := windowsParent(cfg)
+		_, err := windowsRuntimeFromConfig(cfg)
 		require.Error(t, err)
 	}
 	cfg.Config = v1.Config{WorkingDir: `C:\Windows`}
-	_, _, err = windowsParent(cfg)
+	_, err = windowsRuntimeFromConfig(cfg)
 	require.ErrorContains(t, err, "WORKDIR")
 }
 
@@ -183,6 +193,9 @@ func TestWindowsAppFiles(t *testing.T) {
 	}
 	require.Error(t, files.add(windowsTestHeader("Files/app/"+strings.Repeat("a", maxWindowsPath)), strings.NewReader("app"), appLayer))
 	require.Contains(t, files, "FILES/APP")
+	h = windowsTestHeader("Files/app/sparse.dat")
+	h.PAXRecords["GNU.sparse.map"] = "0,1"
+	require.ErrorContains(t, files.add(h, nil, appLayer), "sparse")
 	h = windowsTestHeader("Files/app/new.exe")
 	h.PAXRecords["MSWINDOWS.rawsd"] = "custom"
 	require.ErrorContains(t, files.add(h, strings.NewReader("app"), appLayer), "ACL")
@@ -194,13 +207,62 @@ func TestWindowsAppFiles(t *testing.T) {
 	require.Error(t, files.add(h, nil, outputLayer))
 }
 
+// The fixture records only nonzero 32-byte blocks (offset: hex) of the two
+// COPY hive layouts from Microsoft's .NET 10.0.12 Server Core 2025 runtime,
+// layer sha256:a8d8dbd29dadce5d8285b6f3586b7574e9cff84216892752c2c2957ec54e5cb4.
+func TestWindowsCopyHiveLayouts(t *testing.T) {
+	data, err := os.ReadFile("testdata/windows-copy-hives.json")
+	require.NoError(t, err)
+	var fixture map[string]map[int]string
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	for _, tc := range []struct {
+		name           string
+		times, content []int
+	}{
+		{"Hives/Software_Delta", []int{512, 4136}, []int{4208}},
+		{"Hives/System_Delta", []int{512, 4136, 4408, 4520, 4624}, []int{4480, 4740, 4752}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hive := make([]byte, 8192)
+			for off, s := range fixture[tc.name] {
+				b, err := hex.DecodeString(s)
+				require.NoError(t, err)
+				copy(hive[off:], b)
+			}
+			check := func() error { return checkWindowsHive(tc.name, int64(len(hive)), bytes.NewReader(hive)) }
+			require.NoError(t, check())
+			for _, off := range tc.times {
+				for i := off; i < off+8; i++ {
+					hive[i] ^= 0xff
+				}
+				require.NoError(t, check(), "timestamp at %d", off)
+				for _, idx := range []int{off - 1, off + 8} {
+					hive[idx] ^= 1
+					require.Error(t, check(), "timestamp boundary %d", idx)
+					hive[idx] ^= 1
+				}
+			}
+			for _, idx := range tc.content {
+				hive[idx] ^= 1
+				require.Error(t, check(), "key or value byte %d", idx)
+				hive[idx] ^= 1
+			}
+		})
+	}
+}
+
 func windowsTestImage(t *testing.T, rev int, layers ...v1.Layer) *windowsImage {
+	t.Helper()
+	return windowsTestRelease(t, 20348, rev, layers...)
+}
+
+func windowsTestRelease(t *testing.T, build, rev int, layers ...v1.Layer) *windowsImage {
 	t.Helper()
 	img, err := mutate.AppendLayers(empty.Image, layers...)
 	require.NoError(t, err)
 	cfg, err := img.ConfigFile()
 	require.NoError(t, err)
-	cfg.OS, cfg.Architecture, cfg.OSVersion = "windows", "amd64", fmt.Sprintf("10.0.20348.%d", rev)
+	cfg.OS, cfg.Architecture, cfg.OSVersion = "windows", "amd64", fmt.Sprintf("10.0.%d.%d", build, rev)
 	cfg.Config = v1.Config{WorkingDir: `C:\app`, Entrypoint: []string{"foo.exe"}, User: "ContainerUser"}
 	img, err = mutate.ConfigFile(img, cfg)
 	require.NoError(t, err)
@@ -210,30 +272,43 @@ func windowsTestImage(t *testing.T, rev int, layers ...v1.Layer) *windowsImage {
 	require.NoError(t, err)
 	ref, err := name.NewDigest("registry.example/app@" + d.String())
 	require.NoError(t, err)
-	return &windowsImage{ref: ref, config: cfg, image: img, manifest: m, revision: rev}
+	version, err := parseWindowsVersion(cfg)
+	require.NoError(t, err)
+	return &windowsImage{ref: ref, config: cfg, image: img, manifest: m, version: version}
 }
 
-func TestWindowsNativeReconstruction(t *testing.T) {
+func windowsTestAppLayer(t *testing.T) v1.Layer {
+	t.Helper()
+	return windowsTestFileLayer(t, "Files/app/foo.exe")
+}
+
+func windowsTestFileLayer(t *testing.T, name string) v1.Layer {
+	t.Helper()
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	require.NoError(t, tw.WriteHeader(windowsTestHeader("Files/app/foo.exe")))
+	require.NoError(t, tw.WriteHeader(windowsTestHeader(name)))
 	_, err := tw.Write([]byte("app"))
 	require.NoError(t, err)
 	require.NoError(t, tw.Close())
+	return static.NewLayer(buf.Bytes(), v1types.OCIUncompressedLayer)
+}
+
+func TestWindowsNativeReconstruction(t *testing.T) {
+	family := windowsFamilies[0]
 	old := static.NewLayer([]byte("old"), v1types.OCIUncompressedLayer)
 	newBase := static.NewLayer([]byte("new"), v1types.OCIUncompressedLayer)
-	app := static.NewLayer(buf.Bytes(), v1types.OCIUncompressedLayer)
+	app := windowsTestAppLayer(t)
 	parent := windowsTestImage(t, 999, old)
 	src := windowsTestImage(t, 999, old, app)
 	base := windowsTestImage(t, 1000, newBase)
-	_, err = prepareWindows(t.Context(), src, parent, parent, nil)
+	_, err := prepareWindows(t.Context(), src, parent, parent, family, nil)
 	require.ErrorIs(t, err, types.ErrNoUpdatesFound)
-	_, err = prepareWindows(t.Context(), src, windowsTestImage(t, 998, old), parent, nil)
+	_, err = prepareWindows(t.Context(), src, windowsTestImage(t, 998, old), parent, family, nil)
 	require.ErrorContains(t, err, "cannot service")
 	forged := windowsTestImage(t, 999, newBase, app)
 	forged.config.RootFS.DiffIDs[0] = parent.config.RootFS.DiffIDs[0]
-	require.ErrorContains(t, verifyWindowsParent(forged, parent), "DiffID")
-	p, err := prepareWindows(t.Context(), src, base, parent, nil)
+	require.ErrorContains(t, verifyWindowsParent(forged, parent, family), "DiffID")
+	p, err := prepareWindows(t.Context(), src, base, parent, family, nil)
 	require.NoError(t, err)
 	config, err := p.exportConfig()
 	require.NoError(t, err)
