@@ -3,7 +3,6 @@ package gateway
 import (
 	"archive/tar"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -11,36 +10,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/cli/cli/config"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/moby/buildkit/client"
-	"github.com/moby/buildkit/client/llb"
-	"github.com/moby/buildkit/exporter/containerimage/exptypes"
-	gwclient "github.com/moby/buildkit/frontend/gateway/client"
-	"github.com/moby/buildkit/session"
-	"github.com/moby/buildkit/session/auth/authprovider"
 	"github.com/opencontainers/go-digest"
-	specs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+
+	"github.com/project-copacetic/copacetic/pkg/cmd"
+	"github.com/project-copacetic/copacetic/pkg/types"
 )
 
-// These are single-platform manifests, not floating tags. Only the two inspected
-// samples are in scope: their application payloads live entirely under C:\app.
-const (
-	nanoServer = "mcr.microsoft.com/windows/nanoserver@sha256:e3e07564b77bd69b634da6d3995d9292d7ac83daa082ae6e6db0bc52ce3a93d8"
-	unzipTool  = "docker.io/library/busybox@sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a"
-)
-
-// The checksums pin the official win-x64 ZIPs verified against Microsoft's
-// .NET 10.0.12 release metadata. Only the OS revision changes.
 type windowsSample struct {
-	app      string
-	source   string
-	archive  string
-	checksum digest.Digest
+	app    string
+	source string
 	// Zero-based COPY layers in the pinned source, used only as a test oracle.
 	payloadLayers []int
 }
@@ -54,6 +37,7 @@ func TestWindowsReconstruction(t *testing.T) {
 		t.Skip("set COPA_WINDOWS_TEST_REPO to enable Windows test image pushes")
 	}
 	require.NotEmpty(t, buildkitAddr, "set COPA_BUILDKIT_ADDR to a Linux BuildKit worker")
+	t.Setenv("COPA_EXPERIMENTAL", "1")
 	repo, err := name.NewRepository(destination, name.StrictValidation)
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
@@ -74,49 +58,30 @@ func TestWindowsReconstruction(t *testing.T) {
 		{
 			app:           "dotnetapp",
 			source:        "mcr.microsoft.com/dotnet/samples@sha256:2ebd95e625767387aa1daa3360a59f4411ee6d0e77c7c9abc8d1c351a834362a",
-			archive:       "https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.12/dotnet-runtime-10.0.12-win-x64.zip",
-			checksum:      "sha256:da3947e6acbb5228e4e987c7585aa40ce2d7000856e3da0804e6ee3771e806dc",
 			payloadLayers: []int{5, 7},
 		},
 		{
 			app:           "aspnetapp",
 			source:        "mcr.microsoft.com/dotnet/samples@sha256:9256187d94f845c0b6b2cd482528b6bcd3bd384bbcb3d6f5b7ea332d6df52234",
-			archive:       "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/10.0.12/aspnetcore-runtime-10.0.12-win-x64.zip",
-			checksum:      "sha256:79935405bea37fe6229c498b43ff9c638b8517b1523a0e4dcc2b494e454d4f9c",
 			payloadLayers: []int{5, 7, 10},
 		},
 	} {
 		t.Run(sample.app, func(t *testing.T) {
 			tag := repo.Tag(fmt.Sprintf("%s-ltsc2022-%d", sample.app, time.Now().UnixNano()))
-			sample.reconstruct(ctx, t, bk, tag)
+			sample.reconstruct(ctx, t, tag)
 		})
 	}
 }
 
-func (s *windowsSample) state() llb.State {
-	linux := llb.Platform(specs.Platform{OS: "linux", Architecture: "amd64"})
-	archive := llb.HTTP(s.archive, llb.Checksum(s.checksum), llb.Filename("runtime.zip"))
-	unpack := llb.Image(unzipTool, linux).Run(
-		llb.Args([]string{"/bin/unzip", "/in/runtime.zip", "-d", "/out"}),
-		llb.AddMount("/in", archive, llb.Readonly), llb.Network(llb.NetModeNone), linux,
-	)
-	runtimeFiles := unpack.AddMount("/out", llb.Scratch())
-
-	// Never replay the old setx layer, which also modified Windows system files
-	// and registry hives. The only Windows operation is a filesystem copy.
-	windows := llb.Platform(specs.Platform{OS: "windows", Architecture: "amd64"})
-	source := llb.Image(s.source, windows)
-	copyDir := &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}
-	payload := llb.Copy(runtimeFiles, "/", "/Program Files/dotnet", copyDir).
-		Copy(source, "/app", "/app", copyDir)
-	return llb.Image(nanoServer, windows).File(payload, windows)
-}
-
-func (s *windowsSample) reconstruct(ctx context.Context, t *testing.T, bk *client.Client, tag name.Tag) {
+func (s *windowsSample) reconstruct(ctx context.Context, t *testing.T, tag name.Tag) {
 	t.Helper()
+	command := cmd.NewPatchCmd()
+	command.SetArgs([]string{"--windows-reconstruct", "--addr", buildkitAddr, "--image", s.source, "--tag", tag.Name(), "--push", "--progress", "quiet"})
+	require.NoError(t, command.ExecuteContext(ctx))
+	t.Logf("pushed %s", tag.Name())
 	read := func(ref string) (v1.Image, *v1.ConfigFile) {
 		t.Helper()
-		d, err := name.NewDigest(ref)
+		d, err := name.ParseReference(ref)
 		require.NoError(t, err)
 		img, err := remote.Image(d, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
 		require.NoError(t, err)
@@ -125,43 +90,25 @@ func (s *windowsSample) reconstruct(ctx context.Context, t *testing.T, bk *clien
 		return img, cfg
 	}
 	source, original := read(s.source)
-	base, target := read(nanoServer)
-	require.Equal(t, "10.0.20348.5622", original.OSVersion)
-	require.Equal(t, "10.0.20348.6019", target.OSVersion)
-	// Preserve the app's command, user, workdir, ports and healthcheck, not the
-	// old build's parent ID. Use process environment instead of a Windows RUN.
-	target.Created = v1.Time{Time: time.Now().UTC()}
-	target.Config = original.Config
-	target.Config.Image = ""
-	target.Config.Env = append(target.Config.Env, `DOTNET_ROOT=C:\Program Files\dotnet`, `PATH=C:\Windows\system32;C:\Windows;C:\Program Files\dotnet`)
-	cfg, err := json.Marshal(target)
-	require.NoError(t, err)
-	def, err := s.state().Marshal(ctx)
-	require.NoError(t, err)
-	auth := authprovider.DockerAuthProviderConfig{AuthConfigProvider: authprovider.LoadAuthConfig(config.LoadDefaultConfigFile(os.Stderr))}
-	opt := client.SolveOpt{
-		Session: []session.Attachable{authprovider.NewDockerAuthProvider(auth)},
-		Exports: []client.ExportEntry{{Type: client.ExporterImage, Attrs: map[string]string{"name": tag.Name(), "push": "true", "store": "false"}}},
-	}
-	resp, err := bk.Build(ctx, opt, "copa-windows-test", func(ctx context.Context, c gwclient.Client) (*gwclient.Result, error) {
-		res, err := c.Solve(ctx, gwclient.SolveRequest{Definition: def.ToPB()})
-		if err != nil {
-			return nil, err
-		}
-		res.AddMeta(exptypes.ExporterImageConfigKey, cfg)
-		return res, nil
-	}, nil)
-	require.NoError(t, err)
-	out := tag.Context().Digest(resp.ExporterResponse[exptypes.ExporterImageDigestKey])
-	t.Logf("pushed %s (%s)", tag.Name(), out.Name())
-	image, actual := read(out.Name())
-	require.Equal(t, &v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: target.OSVersion}, actual.Platform())
-	require.Equal(t, target.Config, actual.Config)
+	base, target := read("mcr.microsoft.com/windows/nanoserver:ltsc2022-amd64")
+	image, actual := read(tag.Name())
+	require.NotEqual(t, original.OSVersion, actual.OSVersion)
+	require.Equal(t, target.Platform(), actual.Platform())
+	require.Equal(t, original.Config.Entrypoint, actual.Config.Entrypoint)
+	require.Equal(t, original.Config.Cmd, actual.Config.Cmd)
+	require.Equal(t, original.Config.User, actual.Config.User)
+	require.Equal(t, original.Config.WorkingDir, actual.Config.WorkingDir)
+	require.Equal(t, original.Config.ExposedPorts, actual.Config.ExposedPorts)
+	require.Equal(t, original.Config.Healthcheck, actual.Config.Healthcheck)
+	require.Subset(t, actual.Config.Env, original.Config.Env)
+	require.Contains(t, actual.Config.Env, `DOTNET_ROOT=C:\Program Files\dotnet`)
+	require.Equal(t, s.source, actual.Config.Labels[types.AnnotationPatchOriginName])
 	before, err := base.Manifest()
 	require.NoError(t, err)
 	after, err := image.Manifest()
 	require.NoError(t, err)
 	require.Len(t, before.Layers, 1)
+	require.Equal(t, s.source, after.Annotations[types.AnnotationPatchOriginName])
 	require.Len(t, after.Layers, 2)
 	require.Equal(t, before.Layers[0].Digest, after.Layers[0].Digest)
 	require.Len(t, actual.RootFS.DiffIDs, 2)

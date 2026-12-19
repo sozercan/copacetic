@@ -135,6 +135,12 @@ func waitForPatchShutdown(done <-chan error, canceled bool) (bool, error) {
 
 // patchWithContext orchestrates the main patching workflow.
 func patchWithContext(ctx context.Context, opts *types.Options) error {
+	// Windows reconstruction pins registry manifests before the Linux-specific
+	// platform discovery, source recovery, and package manager paths.
+	if opts.WindowsReconstruct {
+		return reconstructWindows(ctx, opts)
+	}
+
 	// A source policy can select a different registry or daemon input. Layout
 	// input is read only from the layout, where Image only selects an image,
 	// so the policy applies to its tooling sources but not to that selector.

@@ -28,6 +28,7 @@ import (
 )
 
 type patchArgs struct {
+	windowsReconstruct  bool
 	appImage            string
 	report              string
 	patchedTag          string
@@ -101,6 +102,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			defer signal.Stop(forceQuitCh)
 
 			opts := &types.Options{
+				WindowsReconstruct:  ua.windowsReconstruct,
 				Image:               ua.appImage,
 				Report:              ua.report,
 				PatchedTag:          ua.patchedTag,
@@ -170,6 +172,17 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				}
 			}
 
+			if ua.windowsReconstruct {
+				if !hasImage || ua.inputOCILayout != "" {
+					return errors.New("--windows-reconstruct requires a single registry --image")
+				}
+				for _, flag := range []string{"scanner", "format", "compression", "force-compression", "eol-api-url", "working-folder"} {
+					if cmd.Flags().Changed(flag) {
+						return fmt.Errorf("--windows-reconstruct cannot be used with --%s", flag)
+					}
+				}
+			}
+
 			if hasConfig {
 				if ua.appImage != "" || ua.patchedTag != "" {
 					return errors.New("--config cannot be used with --image or --tag")
@@ -236,6 +249,8 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 
 	// Experimental flags - only available when COPA_EXPERIMENTAL=1
 	if os.Getenv("COPA_EXPERIMENTAL") == "1" {
+		flags.BoolVar(&ua.windowsReconstruct, "windows-reconstruct", false,
+			"[EXPERIMENTAL] Reconstruct a single windows/amd64 Nano Server LTSC 2022 application on a serviced base (requires --push)")
 		flags.StringVar(&ua.chartRegistry, "chart-registry", "", "[EXPERIMENTAL] OCI registry to push patched wrapper charts (e.g. oci://ghcr.io/myorg/charts)")
 		flags.StringVar(&ua.chartName, "chart", "", "[EXPERIMENTAL] Helm chart name for single chart patching mode")
 		flags.StringVar(&ua.chartVersion, "chart-version", "", "[EXPERIMENTAL] Helm chart version (required with --chart)")
