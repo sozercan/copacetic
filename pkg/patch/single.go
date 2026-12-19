@@ -210,8 +210,8 @@ func patchSingleArchImageWithSourceAndUpdates(
 			}
 		}
 		// An enabled preflight already checked Chisel for every selected
-		// platform. Keep the original check only when enforcement is disabled.
-		if reportFile != "" && !opts.ExitOnEOL {
+		// platform. Keep the original check when preflight is disabled.
+		if reportFile != "" && !opts.ExitOnEOL && opts.Lifecycle == nil {
 			if bk, err := bkNewClient(ctx, bkOpts); err == nil {
 				defer bk.Close()
 				err = rejectTargetedNativeChiselPatch(ctx, bk, ref, &targetPlatform.Platform, opts.OCISource)
@@ -232,12 +232,10 @@ func patchSingleArchImageWithSourceAndUpdates(
 	bkClient, err := bkNewClient(connect, bkOpts)
 	release()
 	if err != nil {
-		if !multiPlatform && opts.ExitOnEOL && target.canVerifyReport() {
+		if !multiPlatform && (opts.ExitOnEOL || opts.Lifecycle != nil) && target.canVerifyReport() {
 			target.image = ref
-			fallback, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
-			defer cancel()
-			target.reportOnly(fallback, opts)
-			return nil, errors.Join(err, target.policy)
+			target.unavailable = err
+			return nil, errors.Join(err, lifecyclePreflight(ctx, opts, nil, lifecycleTargets{target}))
 		}
 		return nil, err
 	}
@@ -428,7 +426,8 @@ func patchSingleArchImageWithSourceAndUpdates(
 	eg.Go(func() error {
 		defer pipeW.Close()
 		result, vexData, err := executePatchBuild(buildCtx, bkClient, buildConfig, buildkitImageRef, &targetPlatform, opts.OCISource,
-			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, opts.EOLAPIBaseURL, toolchainPatchLevel, goVCSURL, chiselRelease,
+			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel,
+			opts.ExitOnEOL || opts.Lifecycle != nil, opts.EOLAPIBaseURL, toolchainPatchLevel, goVCSURL, chiselRelease,
 			sourceImageName, baseImageLocator, expectedSourceDigest, requireBaseManifest, originalAnnotations)
 		patchBuildErr = err
 		if err != nil {
@@ -505,7 +504,7 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 	}
 	if updates == nil {
 		var err error
-		updates, err = report.TryParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
+		updates, err = report.ParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel, opts.Lifecycle != nil)
 		if err != nil {
 			return nil, err
 		}

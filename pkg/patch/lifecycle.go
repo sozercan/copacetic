@@ -21,15 +21,16 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
-	log "github.com/sirupsen/logrus"
 )
 
 type lifecycleTarget struct {
 	platform     *types.PatchPlatform
 	image        string
 	updates      *unversioned.UpdateManifest
-	policy       error
+	run          *lifecycle.Run
+	result       *lifecycle.Result
 	checked      bool
+	unavailable  error
 	configDigest digest.Digest
 	config       *buildkit.Config
 	nativeChisel bool
@@ -53,12 +54,8 @@ func lifecycleEndpoint(opts *types.Options) string {
 
 func lifecycleTimeout(timeout time.Duration) time.Duration { return min(timeout/10, 30*time.Second) }
 
-func (t *lifecycleTarget) hasReportOS() bool {
-	return t.canVerifyReport() && t.matchesReport()
-}
-
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
-	if !opts.ExitOnEOL {
+	if opts.Lifecycle == nil && !opts.ExitOnEOL {
 		return nil
 	}
 	var targets lifecycleTargets
@@ -87,13 +84,36 @@ func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platfo
 // An empty-report-only run budgets even the builder connection. Otherwise
 // required pulls use the patch deadline. Checks overlap; none may outlive the patch.
 func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, targets lifecycleTargets) error {
-	if !opts.ExitOnEOL {
+	run := opts.Lifecycle
+	if run == nil {
+		if !opts.ExitOnEOL {
+			return nil
+		}
+		// An OS policy is not an inventory request. Do not enable report ingestion,
+		// filesystem discovery or package lookups in the caller's options.
+		var err error
+		run, err = lifecycle.NewRun(lifecycleEndpoint(opts))
+		if err != nil {
+			return err
+		}
+	}
+	var eligible lifecycleTargets
+	for _, t := range targets {
+		t.run = run
+		t.result = lifecycle.NewResult(sourceDisplayName(opts), buildkit.FormatPlatform(t.platform.Platform))
+		switch {
+		case !isSupportedPatchPlatform(&t.platform.Platform):
+			t.result.Gap(fmt.Errorf("unsupported patch platform %s", t.result.Platform))
+		default:
+			eligible = append(eligible, t)
+			continue
+		}
+		run.Record(t.result)
+	}
+	if len(eligible) == 0 {
 		return nil
 	}
-	targets = slices.DeleteFunc(slices.Clone(targets), func(t *lifecycleTarget) bool { return !isSupportedPatchPlatform(&t.platform.Platform) })
-	if len(targets) == 0 {
-		return nil
-	}
+	targets = eligible
 	budget := lifecycleTimeout(opts.Timeout)
 	ctx := parent
 	if !slices.ContainsFunc(targets, (*lifecycleTarget).needsInput) {
@@ -102,18 +122,26 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 		defer cancel()
 	}
 	if err := targets.inspect(ctx, bk, opts); err != nil {
-		log.Warnf("Could not inspect image OS: %v", err)
 		fallback, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 		targets.each(func(t *lifecycleTarget) {
 			if !t.checked {
+				t.result.Gap(err)
 				t.reportOnly(fallback, opts)
+				if opts.Lifecycle != nil {
+					t.assessInventory(fallback)
+				}
 			}
 		})
 	}
 	var policy error
 	for _, t := range targets {
-		policy = errors.Join(policy, t.policy)
+		r := t.result
+		run.Record(r)
+		if opts.ExitOnEOL && r.OSStatus() == lifecycle.EOL {
+			os := r.Components[0]
+			policy = errors.Join(policy, fmt.Errorf("%w: %s %s (%s)", types.ErrLifecyclePolicy, os.Name, os.Version, r.Platform))
+		}
 	}
 	// A deadline on a sibling must not turn a confirmed rejection into
 	// an ordinary timeout that bulk or chart mode can ignore.
@@ -121,6 +149,9 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 }
 
 func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, opts *types.Options) error {
+	if len(ts) == 1 && ts[0].unavailable != nil {
+		return ts[0].unavailable
+	}
 	// Empty reports share a short budget. If any child actually needs its
 	// layers, allow cold startup until the patch deadline, reserving only
 	// the last half-check for verified reports if BuildKit is unavailable.
@@ -164,14 +195,25 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 			checks, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
 			defer cancel()
 			t.resolveOS(checks, c, opts)
+			if opts.Lifecycle != nil {
+				t.assessInventory(checks)
+			}
 		})
 		return gw.NewResult(), nil
 	}, nil)
 	return err
 }
 
+func (t *lifecycleTarget) assessInventory(ctx context.Context) {
+	t.result.Gaps = append(t.result.Gaps, "Scanner inventory cannot establish filesystem coverage or file ownership.")
+	if t.updates == nil || len(t.updates.Packages) == 0 {
+		t.result.Gaps = append(t.result.Gaps, "No scanner package inventory available.")
+	}
+	t.result.Assess(ctx, t.run, t.withReportInventory(nil))
+}
+
 func (t *lifecycleTarget) canVerifyReport() bool {
-	return t.updates != nil && t.updates.ImageID != "" && t.updates.Metadata.OS.Type != "" && t.updates.Metadata.OS.Version != ""
+	return t.updates != nil && t.updates.ImageID != "" && ((t.updates.Metadata.OS.Type != "" && t.updates.Metadata.OS.Version != "") || len(t.updates.Packages) > 0)
 }
 
 // A required pull or connection can use the patch deadline, except for
@@ -192,7 +234,7 @@ func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
 			t.verifyRegistryReport(ctx, opts.Image)
 		}
 	}
-	t.assessOS(ctx, opts, nil)
+	t.assessOS(ctx, nil, "")
 }
 
 // A builder outage need not hide an EOL decision for a registry
@@ -219,6 +261,7 @@ func (t *lifecycleTarget) verifyRegistryReport(ctx context.Context, image string
 	manifest, err := readCapturedManifest(ctx, child, desc)
 	if err == nil && manifest.Config.Digest.Validate() == nil {
 		t.configDigest = manifest.Config.Digest
+		t.result.Digest = desc.Digest.String()
 	}
 }
 
@@ -242,6 +285,9 @@ func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *
 	if err != nil {
 		return nil, err
 	}
+	if desc, err := source.PlatformDescriptor(ctx, p); err == nil {
+		t.result.Digest = desc.Digest.String()
+	}
 	state, err := source.State(ctx, p, data)
 	return &buildkit.Config{Client: c, Platform: p, ConfigData: data, ImageState: state}, err
 }
@@ -252,15 +298,16 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 	p := &t.platform.Platform
 	cfg, err := suppliedConfig(ctx, c, t, opts)
 	if err != nil {
-		log.Warnf("Could not read image OS for %s: %v", buildkit.FormatPlatform(t.platform.Platform), err)
+		t.result.Gap(err)
 		return
 	}
 	if opts.OCISource == nil {
 		_, actual, _ := strings.Cut(cfg.SuppliedImage, "@")
 		if _, selected, pinned := strings.Cut(t.image, "@"); pinned && selected != actual {
-			log.Warn("Resolved image digest differs from selected input")
+			t.result.Gap(errors.New("resolved image digest differs from selected input"))
 			return
 		}
+		t.result.Digest = actual
 	}
 	t.config, t.configDigest = cfg, digest.FromBytes(cfg.ConfigData)
 	if t.needsInput() {
@@ -298,31 +345,30 @@ func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *type
 	if err == nil && exists {
 		os, err = common.GetOSInfo(read, data)
 	}
-	if err != nil {
-		log.Debugf("Could not read os-release: %v", err)
-	}
-	t.assessOS(ctx, opts, os)
+	t.result.Gap(err)
+	t.assessOS(ctx, os, "/etc/os-release")
 }
 
-func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, os *common.OSInfo) {
+func (t *lifecycleTarget) assessOS(ctx context.Context, os *common.OSInfo, evidence string) {
 	t.checked = true
-	platform := buildkit.FormatPlatform(t.platform.Platform)
 	if os == nil || os.Version == "" {
-		if !t.hasReportOS() {
-			log.Warnf("OS EOL status unknown for %s: no verified OS metadata", platform)
+		if !t.matchesReport() {
 			return
 		}
 		report := t.updates.Metadata.OS
 		os = &common.OSInfo{Type: report.Type, Version: report.Version}
+		evidence = "scan report OS metadata"
 	}
 	name := strings.ToLower(strings.TrimSpace(os.Type))
 	if name != "rhel" {
 		name = utils.CanonicalOSType(name)
 	}
-	eol, err := lifecycle.CheckOS(ctx, lifecycleEndpoint(opts), name, os.Version)
-	if err != nil {
-		log.Warnf("OS EOL status unknown for %s %s (%s): %v", name, os.Version, platform, err)
-	} else if eol {
-		t.policy = fmt.Errorf("%w: %s %s (%s)", types.ErrLifecyclePolicy, name, os.Version, platform)
+	if name == "" || os.Version == "" {
+		return
 	}
+	component := lifecycle.Component{Type: lifecycle.OS, Name: name, Version: os.Version, Evidence: evidence}
+	if evidence == "/etc/os-release" {
+		component.Paths = []string{evidence}
+	}
+	t.result.Assess(ctx, t.run, []lifecycle.Component{component})
 }
