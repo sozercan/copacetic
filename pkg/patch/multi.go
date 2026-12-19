@@ -137,13 +137,19 @@ func patchMultiPlatformImage(
 				platforms = append(platforms, platformCopy)
 			}
 		} else {
-			// Patch supported platforms, retaining any source preservation decisions.
+			// Registry discovery includes unsupported children (e.g. Windows).
+			// Preserve them before preflight so they never become failed patch attempts.
+			hasTarget := false
 			for _, p := range discoveredPlatforms {
-				platformCopy := p
-				platformCopy.ReportFile = "" // No vulnerability report, just patch with latest packages
-				platforms = append(platforms, platformCopy)
+				p.ReportFile = ""
+				p.ShouldPreserve = p.ShouldPreserve || !isSupportedPatchPlatform(&p.Platform)
+				hasTarget = hasTarget || !p.ShouldPreserve
+				platforms = append(platforms, p)
 			}
-			log.Infof("Patching all available platforms")
+			if !hasTarget {
+				return fmt.Errorf("no supported patch platforms in image index %s", image)
+			}
+			log.Info("Patching all supported platforms")
 		}
 	}
 

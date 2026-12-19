@@ -28,7 +28,7 @@ supported for images that use `/var/lib/chisel/manifest.wall`. See
 [Ubuntu Chiseled Images](./chiseled-images.md#platforms-and-provenance).
 
 :::note
-Multi-platform patching preserves platforms not listed above, including Windows. To service a single eligible Windows manifest separately, use [experimental Windows reconstruction](#windows-reconstruction-experimental).
+When Copa discovers multiple platforms and you don't specify a report or `--platform`, it patches supported platforms and preserves the others, including each Windows version, even with `--ignore-errors`. If none of those platforms are supported, Copa stops before publishing. To service a single eligible Windows manifest separately, use [experimental Windows reconstruction](#windows-reconstruction-experimental).
 :::
 
 ## Windows reconstruction (experimental)

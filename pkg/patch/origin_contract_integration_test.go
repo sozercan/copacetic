@@ -226,16 +226,32 @@ func TestOriginContract(t *testing.T) {
 		input := repo + ":windows-source"
 		index := mutate.IndexMediaType(mutate.AppendManifests(empty.Index, addenda...), v1types.OCIImageIndex)
 		require.NoError(t, remote.WriteIndex(originTestReference(t, input), index, remote.WithContext(ctx)))
-		require.NoError(t, patch(input, "windows-preserved", reports, nil))
-		result, err := remote.Index(originTestReference(t, repo+":windows-preserved"), remote.WithContext(ctx))
-		require.NoError(t, err)
-		manifest, err := result.IndexManifest()
-		require.NoError(t, err)
-		require.Len(t, manifest.Manifests, 3)
 		original, err := index.IndexManifest()
 		require.NoError(t, err)
-		for _, expected := range original.Manifests[1:] {
-			require.Contains(t, manifest.Manifests, expected, "preserve each exact Windows descriptor")
+		for _, tc := range []struct {
+			name         string
+			report       string
+			ignoreErrors bool
+		}{
+			{name: "reports", report: reports},
+			{name: "default"},
+			{name: "ignore-errors", ignoreErrors: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tag := "windows-preserved-" + tc.name
+				require.NoError(t, patch(input, tag, tc.report, func(opts *types.Options) { opts.IgnoreError = tc.ignoreErrors }))
+				result, err := remote.Index(originTestReference(t, repo+":"+tag), remote.WithContext(ctx))
+				require.NoError(t, err)
+				manifest, err := result.IndexManifest()
+				require.NoError(t, err)
+				require.Len(t, manifest.Manifests, len(original.Manifests))
+				patched, err := contractPlatformImage(t, result, manifest, originAMD64).Digest()
+				require.NoError(t, err)
+				require.NotEqual(t, original.Manifests[0].Digest, patched, "patch the Linux image")
+				for _, expected := range original.Manifests[1:] {
+					require.Contains(t, manifest.Manifests, expected, "preserve each exact Windows descriptor")
+				}
+			})
 		}
 	})
 
