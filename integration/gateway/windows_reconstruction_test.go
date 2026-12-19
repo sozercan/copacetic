@@ -78,6 +78,7 @@ func TestWindowsReconstruction(t *testing.T) {
 			payloadLayers: []int{5, 7, 9},
 		},
 	} {
+		require.NoError(t, ctx.Err())
 		t.Run(sample.app, func(t *testing.T) {
 			tag := repo.Tag(fmt.Sprintf("%s-%s-%d", sample.app, sample.release, time.Now().UnixNano()))
 			sample.reconstruct(ctx, t, tag)
