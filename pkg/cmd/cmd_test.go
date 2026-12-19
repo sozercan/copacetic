@@ -200,3 +200,10 @@ func TestNewPatchCmdLibraryPatchLevel(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowsReconstructionNeedsNoDedicatedFlag(t *testing.T) {
+	for _, experimental := range []string{"", "1"} {
+		t.Setenv("COPA_EXPERIMENTAL", experimental)
+		require.Nil(t, NewPatchCmd().Flags().Lookup("windows-reconstruct"))
+	}
+}

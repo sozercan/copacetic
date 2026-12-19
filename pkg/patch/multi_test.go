@@ -142,6 +142,17 @@ func TestPatchMultiPlatformImageRejectsMissingDiscoveredPlatforms(t *testing.T) 
 	assert.ErrorContains(t, err, "docker.io/library/nginx:1.25")
 }
 
+func TestPatchMultiPlatformImageRejectsUnsupportedOnlyIndex(t *testing.T) {
+	platforms := []types.PatchPlatform{
+		{Platform: v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.5622"}},
+		{Platform: v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.6019"}},
+	}
+	for _, ignore := range []bool{false, true} {
+		err := patchMultiPlatformImage(t.Context(), &types.Options{Image: "example.invalid/app:v1", Push: true, IgnoreError: ignore}, platforms)
+		require.ErrorContains(t, err, "no supported patch platforms")
+	}
+}
+
 func TestPatchMultiPlatformImageRejectsUnavailableRequestedPlatforms(t *testing.T) {
 	t.Parallel()
 
