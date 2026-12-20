@@ -223,19 +223,50 @@ func TestOriginContract(t *testing.T) {
 			require.NoError(t, err)
 			addenda = append(addenda, mutate.IndexAddendum{Add: windows, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "windows", Architecture: originAMD64, OSVersion: version}}})
 		}
+		// Microsoft's HostProcess v1.0.0 base has no os.version. It must
+		// survive alongside versioned Windows siblings with the same arch.
+		const hostProcess = "mcr.microsoft.com/oss/kubernetes/windows-host-process-containers-base-image@sha256:4c5b2a2c0440d2fb50715774c5d1cb2a26997ce1d1d86586cbea882953bfad70"
+		hp, err := remote.Image(originTestReference(t, hostProcess), remote.WithContext(ctx))
+		require.NoError(t, err)
+		addenda = append(addenda, mutate.IndexAddendum{Add: hp, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: windowsOS, Architecture: originAMD64}}})
+		t.Run("hostprocess-with-versioned-descriptor", func(t *testing.T) {
+			t.Setenv("COPA_EXPERIMENTAL", "1")
+			// Version metadata on the descriptor must not hide the verified base.
+			platform := &v1.Platform{OS: windowsOS, Architecture: originAMD64, OSVersion: "10.0.20348.0"}
+			idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{Add: hp, Descriptor: v1.Descriptor{Platform: platform}})
+			ref := repo + ":versioned-hostprocess"
+			require.NoError(t, remote.WriteIndex(originTestReference(t, ref), idx, remote.WithContext(ctx)))
+			require.ErrorIs(t, patch(ref, "hostprocess-out", "", nil), errWindowsHostProcess)
+		})
 		input := repo + ":windows-source"
 		index := mutate.IndexMediaType(mutate.AppendManifests(empty.Index, addenda...), v1types.OCIImageIndex)
 		require.NoError(t, remote.WriteIndex(originTestReference(t, input), index, remote.WithContext(ctx)))
-		require.NoError(t, patch(input, "windows-preserved", reports, nil))
-		result, err := remote.Index(originTestReference(t, repo+":windows-preserved"), remote.WithContext(ctx))
-		require.NoError(t, err)
-		manifest, err := result.IndexManifest()
-		require.NoError(t, err)
-		require.Len(t, manifest.Manifests, 3)
 		original, err := index.IndexManifest()
 		require.NoError(t, err)
-		for _, expected := range original.Manifests[1:] {
-			require.Contains(t, manifest.Manifests, expected, "preserve each exact Windows descriptor")
+		for _, tc := range []struct {
+			name         string
+			report       string
+			ignoreErrors bool
+		}{
+			{name: "reports", report: reports},
+			{name: "default"},
+			{name: "ignore-errors", ignoreErrors: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tag := "windows-preserved-" + tc.name
+				require.NoError(t, patch(input, tag, tc.report, func(opts *types.Options) { opts.IgnoreError = tc.ignoreErrors }))
+				result, err := remote.Index(originTestReference(t, repo+":"+tag), remote.WithContext(ctx))
+				require.NoError(t, err)
+				manifest, err := result.IndexManifest()
+				require.NoError(t, err)
+				require.Len(t, manifest.Manifests, len(original.Manifests))
+				patched, err := contractPlatformImage(t, result, manifest, originAMD64).Digest()
+				require.NoError(t, err)
+				require.NotEqual(t, original.Manifests[0].Digest, patched, "patch the Linux image")
+				for _, expected := range original.Manifests[1:] {
+					require.Contains(t, manifest.Manifests, expected, "preserve each exact Windows descriptor")
+				}
+			})
 		}
 	})
 

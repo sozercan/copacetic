@@ -226,7 +226,13 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	// Handle empty report path - check if image is manifest list or single platform
 	if reportPath == "" {
 		// Discover platforms from the image reference to determine if it's multi-platform
-		discoveredPlatforms, err := discoverPlatformsForOptions(ctx, opts)
+		var discoveredPlatforms []types.PatchPlatform
+		var registry *buildkit.RegistrySnapshot
+		if opts.OCISource == nil {
+			discoveredPlatforms, registry, err = buildkit.DiscoverPlatformsAndRegistrySource(ctx, image)
+		} else {
+			discoveredPlatforms, err = discoverOCIPlatforms(ctx, opts)
+		}
 		if err != nil {
 			if opts.OCISource != nil {
 				return fmt.Errorf("discover platforms in OCI layout input: %w", err)
@@ -261,6 +267,18 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 				err = exportSinglePlatformOCI(ctx, opts, result, &patchPlatform)
 			}
 			return err
+		}
+
+		// Use the registry snapshot that established the platform. Never resolve a
+		// mutable tag again or substitute a remote image for a local one.
+		if opts.OCISource == nil && len(discoveredPlatforms) == 1 && discoveredPlatforms[0].OS == windowsOS {
+			if os.Getenv("COPA_EXPERIMENTAL") != "1" {
+				return errors.New("patching a Windows image is experimental; set COPA_EXPERIMENTAL=1")
+			}
+			if registry == nil {
+				return errWindowsSingleManifest
+			}
+			return reconstructWindows(ctx, opts, registry)
 		}
 
 		if len(discoveredPlatforms) <= 1 {
@@ -344,7 +362,7 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	}
 	var patchPlatform types.PatchPlatform
 	if opts.OCISource != nil {
-		discoveredPlatforms, discoverErr := discoverPlatformsForOptions(ctx, opts)
+		discoveredPlatforms, discoverErr := discoverOCIPlatforms(ctx, opts)
 		if discoverErr != nil {
 			return fmt.Errorf("discover platforms in OCI layout input: %w", discoverErr)
 		}
@@ -383,10 +401,7 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	return err
 }
 
-func discoverPlatformsForOptions(ctx context.Context, opts *types.Options) ([]types.PatchPlatform, error) {
-	if opts.OCISource == nil {
-		return buildkit.DiscoverPlatformsFromReferenceWithContext(ctx, opts.Image)
-	}
+func discoverOCIPlatforms(ctx context.Context, opts *types.Options) ([]types.PatchPlatform, error) {
 	discovered, err := opts.OCISource.Platforms(ctx)
 	if err != nil {
 		return nil, err
@@ -497,6 +512,8 @@ func getErrorInfo(err error) tui.ErrorInfo {
 
 	// Check for common error patterns and provide helpful hints
 	switch {
+	case errors.Is(err, errWindowsHostProcess):
+		return tui.ErrorInfo{Title: "OS patching not applicable", Message: errStr}
 	case containsIgnoreCase(errStr, "no updates found"):
 		return tui.ErrorInfo{
 			Title:   "No Updates Available",

@@ -91,4 +91,4 @@ type PackageManager interface {
 
 3. **Platform Limitations**:
    - While BuildKit has experimental Windows container support, Windows containers lack a standardized package upgrade mechanism
-   - This makes package-based patching currently impractical on Windows
+   - This makes package-based patching currently impractical on Windows. [Experimental Windows reconstruction](./multiplatform-patching.md#windows-reconstruction-experimental) uses the serviced Nano Server or Server Core image from the same LTSC release as the OS update artifact. It verifies and copies application files onto that image instead of reusing arbitrary upper layers or waiting for an updated application image.

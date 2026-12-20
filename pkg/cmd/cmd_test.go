@@ -200,3 +200,21 @@ func TestNewPatchCmdLibraryPatchLevel(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowsReconstructionNeedsNoDedicatedFlag(t *testing.T) {
+	for _, experimental := range []string{"", "1"} {
+		t.Setenv("COPA_EXPERIMENTAL", experimental)
+		require.Nil(t, NewPatchCmd().Flags().Lookup("windows-reconstruct"))
+	}
+}
+
+func TestPatchCommandHonorsCallerCancellation(t *testing.T) {
+	original := patchImage
+	t.Cleanup(func() { patchImage = original })
+	patchImage = func(ctx context.Context, _ *types.Options) error { return ctx.Err() }
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cmd := NewPatchCmd()
+	cmd.SetArgs([]string{"-i", "example.com/test:input"})
+	require.ErrorIs(t, cmd.ExecuteContext(ctx), context.Canceled)
+}
