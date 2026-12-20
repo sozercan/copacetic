@@ -211,7 +211,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 		}
 		// An enabled preflight already checked Chisel for every selected
 		// platform. Keep the original check when preflight is disabled.
-		if reportFile != "" && !opts.ExitOnEOL && opts.Lifecycle == nil {
+		if reportFile != "" && !opts.ExitOnEOL && !opts.InventoryEnabled() {
 			if bk, err := bkNewClient(ctx, bkOpts); err == nil {
 				defer bk.Close()
 				err = rejectTargetedNativeChiselPatch(ctx, bk, ref, &targetPlatform.Platform, opts.OCISource)
@@ -504,7 +504,7 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 	}
 	if updates == nil {
 		var err error
-		updates, err = report.ParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel, opts.Lifecycle != nil)
+		updates, err = report.ParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel, opts.InventoryEnabled())
 		if err != nil {
 			return nil, err
 		}

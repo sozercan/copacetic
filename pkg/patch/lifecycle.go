@@ -93,7 +93,7 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 		// An OS policy is not an inventory request. Do not enable report ingestion,
 		// filesystem discovery or package lookups in the caller's options.
 		var err error
-		run, err = lifecycle.NewRun(lifecycleEndpoint(opts))
+		run, err = lifecycle.NewRun(nil, lifecycleEndpoint(opts), true)
 		if err != nil {
 			return err
 		}
@@ -103,6 +103,8 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 		t.run = run
 		t.result = lifecycle.NewResult(sourceDisplayName(opts), buildkit.FormatPlatform(t.platform.Platform))
 		switch {
+		case run.Disabled():
+			t.result.Inspection = lifecycle.Disabled
 		case !isSupportedPatchPlatform(&t.platform.Platform):
 			t.result.Gap(fmt.Errorf("unsupported patch platform %s", t.result.Platform))
 		default:
@@ -129,7 +131,7 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 			if !t.checked {
 				t.result.Gap(err)
 				t.reportOnly(fallback, opts)
-				if opts.Lifecycle != nil {
+				if opts.InventoryEnabled() {
 					t.result.Assess(fallback, t.run, t.withReportInventory(nil))
 				}
 			}
@@ -182,7 +184,7 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 		return err
 	}
 	var workers discovery.Workers
-	if opts.Lifecycle != nil {
+	if opts.InventoryEnabled() {
 		workers = discovery.AttachWorkers(&solve)
 	}
 	_, err = bk.Build(ctx, solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
@@ -200,7 +202,7 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 			checks, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
 			defer cancel()
 			t.resolveOS(checks, c, opts)
-			if opts.Lifecycle != nil {
+			if opts.InventoryEnabled() {
 				t.scan(checks, c, workers)
 			}
 		})
