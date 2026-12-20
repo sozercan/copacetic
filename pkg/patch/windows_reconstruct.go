@@ -169,7 +169,7 @@ func windowsImageFromManifest(ref name.Reference, img v1.Image) (*windowsImage, 
 	if isHostProcessCandidate(cfg) {
 		// Verify the actual uncompressed base, including when a builder
 		// recompressed it. A config's claimed DiffID alone is not evidence.
-		const limit = 1 << 20 // Both known base layers expand to just 20 KiB.
+		const limit = 1 << 20 // Cap both the transport and uncompressed base sizes.
 		if m.Layers[0].Size > limit {
 			return nil, errors.New("claimed Windows base layer exceeds the 1 MiB verification limit")
 		}
@@ -185,8 +185,8 @@ func windowsImageFromManifest(ref name.Reference, img v1.Image) (*windowsImage, 
 	return win, nil
 }
 
-// These are the first layer DiffIDs of Microsoft's windows/amd64 images at
-// mcr.microsoft.com/oss/kubernetes/windows-host-process-containers-base-image.
+// First-layer DiffIDs of Microsoft's windows-host-process-containers-base-image
+// under mcr.microsoft.com/oss/kubernetes and mcr.microsoft.com/oss/v2/kubernetes.
 // Neither os.version nor a pod's isolation mode identifies the image's base.
 func isHostProcessCandidate(cfg *v1.ConfigFile) bool {
 	if cfg.OS != windowsOS || cfg.Architecture != windowsArch || len(cfg.RootFS.DiffIDs) == 0 {
@@ -194,7 +194,8 @@ func isHostProcessCandidate(cfg *v1.ConfigFile) bool {
 	}
 	switch cfg.RootFS.DiffIDs[0].String() {
 	case "sha256:cbc4a3699674b610fab016be86692d5538ea23f18436375ec6cb9f5fa9a621a4", // v0.1.0
-		"sha256:f2784c8bc8525977aef9b6cd74e9a899274db7d82cd4b028e0ae049270927585": // v1.0.0
+		"sha256:f2784c8bc8525977aef9b6cd74e9a899274db7d82cd4b028e0ae049270927585", // v1.0.0
+		"sha256:e84a318b09341d5dc05147720cf05a3b511c884e319180c3202e0a2234a62388": // 2.0.0
 		return true
 	}
 	return false

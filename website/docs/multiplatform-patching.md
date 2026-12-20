@@ -61,7 +61,7 @@ Copa uploads by digest, then checks the base, application settings, and file con
 
 ### Windows HostProcess images
 
-[HostProcess containers](https://kubernetes.io/docs/tasks/configure-pod-container/create-hostprocess-pod/) use the Windows host's OS. When Copa verifies the first layer of [Microsoft's dedicated HostProcess base](https://github.com/microsoft/windows-host-process-containers-base-image) (v0.1.0 or v1.0.0), it stops with a nonzero exit code and directs you to update the Windows host. It does not start a build, publish an image, or update the application binary.
+[HostProcess containers](https://kubernetes.io/docs/tasks/configure-pod-container/create-hostprocess-pod/) use the Windows host's OS. When Copa verifies the first layer of [Microsoft's dedicated HostProcess base](https://github.com/microsoft/windows-host-process-containers-base-image) (`v0.1.0` and `v1.0.0` under `oss/kubernetes`, or `2.0.0` under `oss/v2/kubernetes`), it stops with a nonzero exit code and directs you to update the Windows host. It does not start a build, publish an image, or update the application binary.
 
 This check also works for a registry index with a single Windows platform plus attestations. In a mixed index, Copa preserves the HostProcess image unchanged when patching Linux siblings. A missing `os.version` alone does not identify the base. Copa cannot infer a pod's isolation mode from an ordinary Nano Server or Server Core image.
 

@@ -58,19 +58,24 @@ func TestWindowsReconstruction(t *testing.T) {
 		}
 	}
 
-	t.Run("hostprocess", func(t *testing.T) {
+	for _, tc := range []struct{ name, source string }{
 		// Windows Exporter 0.32.2 has one Windows image plus an attestation.
-		const source = "ghcr.io/prometheus-community/windows-exporter@sha256:8c6c3ee99fe76a53d5c00834cf6b278daca1011e4de9fe5306b731e51d5f030c"
-		tag := repo.Tag(fmt.Sprintf("hostprocess-%d", time.Now().UnixNano()))
-		command := cmd.NewPatchCmd()
-		command.SilenceUsage = true
-		command.SetArgs([]string{"--image", source, "--tag", tag.Name(), "--push", "--progress", "quiet"})
-		require.ErrorContains(t, command.ExecuteContext(ctx), "Windows HostProcess base detected")
-		_, err := remote.Head(tag, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
-		var registryErr *transport.Error
-		require.ErrorAs(t, err, &registryErr)
-		require.Equal(t, http.StatusNotFound, registryErr.StatusCode, "must not publish a HostProcess result")
-	})
+		{"hostprocess-index", "ghcr.io/prometheus-community/windows-exporter@sha256:8c6c3ee99fe76a53d5c00834cf6b278daca1011e4de9fe5306b731e51d5f030c"},
+		{"hostprocess-v2", "mcr.microsoft.com/oss/v2/kubernetes/windows-host-process-containers-base-image@sha256:ccb070e2abf8be0f599a4062d63a41b3afbbd55068d3f9e6a92aedff47342475"},
+	} {
+		require.NoError(t, ctx.Err())
+		t.Run(tc.name, func(t *testing.T) {
+			tag := repo.Tag(fmt.Sprintf("%s-%d", tc.name, time.Now().UnixNano()))
+			command := cmd.NewPatchCmd()
+			command.SilenceUsage = true
+			command.SetArgs([]string{"--image", tc.source, "--tag", tag.Name(), "--push", "--progress", "quiet"})
+			require.ErrorContains(t, command.ExecuteContext(ctx), "Windows HostProcess base detected")
+			_, err := remote.Head(tag, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
+			var registryErr *transport.Error
+			require.ErrorAs(t, err, &registryErr)
+			require.Equal(t, http.StatusNotFound, registryErr.StatusCode, "must not publish a HostProcess result")
+		})
+	}
 
 	for _, sample := range []windowsSample{
 		{

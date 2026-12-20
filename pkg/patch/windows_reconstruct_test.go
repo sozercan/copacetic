@@ -70,6 +70,7 @@ func TestWindowsHostProcessBase(t *testing.T) {
 	for _, pin := range []string{
 		"sha256:cbc4a3699674b610fab016be86692d5538ea23f18436375ec6cb9f5fa9a621a4",
 		"sha256:f2784c8bc8525977aef9b6cd74e9a899274db7d82cd4b028e0ae049270927585",
+		"sha256:e84a318b09341d5dc05147720cf05a3b511c884e319180c3202e0a2234a62388",
 	} {
 		base, err := v1.NewHash(pin)
 		require.NoError(t, err)
